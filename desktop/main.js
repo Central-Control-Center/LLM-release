@@ -155,7 +155,7 @@ function createMainWindow() {
     minHeight: 520,
     backgroundColor: '#0f1115',
     title: 'LLM Control Center',
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
+    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, preload: path.join(here, 'preload-main.cjs') },
   });
   guardNavigation(mainWindow);
   mainWindow.loadURL(entryUrl());
@@ -189,6 +189,12 @@ function openPhoneWindow() {
   phoneWindow.on('closed', () => (phoneWindow = null));
 }
 
+// 실제 작업 모드: the Mac folder picker; the server still checks the folder it gets.
+ipcMain.handle('work:pick-folder', async (e) => {
+  if (e.sender !== mainWindow?.webContents) return null;
+  const r = await dialog.showOpenDialog(mainWindow, { title: 'AI가 고칠 수 있게 허락할 폴더', properties: ['openDirectory', 'createDirectory'] });
+  return r.canceled ? null : r.filePaths[0] || null;
+});
 ipcMain.handle('phone:state', () => phoneState());
 ipcMain.handle('phone:set', async (_e, on) => {
   cfg.phone = !!on;

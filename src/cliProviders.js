@@ -67,6 +67,9 @@ export function run(bin, args, { input, timeoutMs = TIMEOUT_MS, signal } = {}) {
       if (code === 0) resolve(out);
       else reject(new Error(`${path.basename(bin)} 종료 코드 ${code}: ${(err || out).trim().slice(-500)}`));
     });
+    // A CLI that exits before reading its input makes the write fail with EPIPE;
+    // the 'close' handler already reports the exit, so don't crash on it.
+    child.stdin.on('error', () => {});
     child.stdin.end(input ?? '');
   });
 }

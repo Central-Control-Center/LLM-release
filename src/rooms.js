@@ -6,6 +6,7 @@ import { flattenPrompt } from './cliProviders.js';
 import { safeModelName } from './security.js';
 import { EXTRACT_PROMPT, findInlineCalcs, runChecks, summarize } from './numcheck.js';
 import { COVERAGE_PROMPT, verifyCoverage, summarizeCoverage } from './coverage.js';
+import { workPrefs, allowedFolder, folderContext, workInstructions, parseEdits, editSummary } from './work.js';
 
 const MANUAL_TIMEOUT_MS = Number(process.env.LLMCC_MANUAL_TIMEOUT_MS || 30 * 60 * 1000);
 
@@ -39,6 +40,15 @@ const MAX_CONTEXT_MESSAGES = 60;
 const RECENT_SHARE = 12;
 const MAX_IMAGE_MESSAGES = 3; // only the most recent pasted pictures are sent again
 const COLORS = ['#d97757', '#10a37f', '#4285f4', '#a855f7', '#eab308', '#ec4899', '#14b8a6', '#64748b'];
+// Each AI's own color from the design (Figma page v0.1.0), used for its initial avatar.
+const IDENTITY_COLORS = [
+  [/claude|anthropic/i, '#e0895a'],
+  [/gemini/i, '#5bb4f0'],
+  [/codex|openai|gpt/i, '#c792ea'],
+  [/muse/i, '#f2a2c4'],
+  [/pickle/i, '#e8d06a'],
+];
+const identityColor = (input) => IDENTITY_COLORS.find(([re]) => re.test(`${input.name || ''} ${input.provider || ''}`))?.[1];
 
 export function makeParticipant(input, index = 0) {
   return {
@@ -47,7 +57,7 @@ export function makeParticipant(input, index = 0) {
     provider: input.provider || 'mock',
     model: safeModelName(input.model),
     persona: input.persona || '',
-    color: input.color || COLORS[index % COLORS.length],
+    color: input.color || identityColor(input) || COLORS[index % COLORS.length],
     enabled: input.enabled !== false,
     strengths: input.strengths || '',
     weaknesses: input.weaknesses || '', // the lead avoids giving these kinds of work
@@ -193,8 +203,10 @@ export function pickLead(room) {
 
 export class RoomRunner extends EventEmitter {
   // available: async () => [{ id, name, strengths, defaultModel }] AIs connected right now, best first.
-  constructor(store, { chatFn = chat, available = async () => [], limits = {} } = {}) {
+  // edits: EditStore for 실제 작업 모드 (null = AIs only talk).
+  constructor(store, { chatFn = chat, available = async () => [], limits = {}, edits = null } = {}) {
     super();
+    this.edits = edits;
     this.limits = { ...ENGINE_DEFAULTS, ...limits };
     this.store = store;
     this.chatFn = chatFn;
@@ -431,6 +443,67 @@ export class RoomRunner extends EventEmitter {
     return room;
   }
 
+  // ---- 실제 작업 모드 --------------------------------------------------------
+  // The room's work folder if the mode is on and the folder is still allowed.
+  _workFolder(room) {
+    if (!this.edits || !room?.workFolder) return null;
+    return allowedFolder(workPrefs(this.store.getSettings()), room.workFolder);
+  }
+
+  // Turn files proposed in an answer into an approval request on that message.
+  _proposeEdit(roomId, agent, folder, files, msg) {
+    const room = this.store.getRoom(roomId);
+    let edit = null;
+    let error = null;
+    try {
+      edit = this.edits.create({ roomId, roomTitle: room.title, agent, folder, files, messageId: msg.id });
+    } catch (err) {
+      error = err.message;
+    }
+    const m = room.messages.find((x) => x.id === msg.id);
+    if (!m) return msg;
+    if (edit) m.editId = edit.id;
+    if (error) m.editError = error;
+    this.store.saveRoom(room);
+    this._emit(roomId, 'message-update', m);
+    if (edit) this._emit(roomId, 'edit', editSummary(edit));
+    return m;
+  }
+
+  // An approval was decided: tasks waiting on it are done.
+  editDecided(edit) {
+    const room = this.store.getRoom(edit.roomId);
+    if (!room) return;
+    if ((room.tasks || []).some((t) => t.editId === edit.id && t.state === 'waiting')) {
+      this._setTasks(edit.roomId, (list) => list.map((t) => (t.editId === edit.id ? { ...t, state: 'done', updatedAt: new Date().toISOString() } : t)));
+    }
+    this._emit(edit.roomId, 'edit', editSummary(edit));
+  }
+
+  // ---- task board (work the lead handed out) ----------------------------------
+  _setTasks(roomId, fn) {
+    const room = this.store.getRoom(roomId);
+    if (!room) return [];
+    room.tasks = fn(room.tasks || []).slice(-40);
+    this.store.saveRoom(room);
+    this._emit(roomId, 'tasks', room.tasks);
+    return room.tasks;
+  }
+  _task(roomId, id, patch) {
+    this._setTasks(roomId, (list) => list.map((t) => (t.id === id ? { ...t, ...patch, updatedAt: new Date().toISOString() } : t)));
+  }
+  // Run one task's turn and keep the board in step with it.
+  async _taskTurn(roomId, task, agent, opts) {
+    this._task(roomId, task.id, { state: agent.provider === 'manual' ? 'waiting' : 'doing', startedAt: new Date().toISOString() });
+    const msg = await this.agentTurn(roomId, agent.id, opts);
+    if (!msg) this._task(roomId, task.id, { state: 'todo' });
+    else {
+      const pending = msg.editId && this.edits?.get(msg.editId)?.state === 'pending';
+      this._task(roomId, task.id, { state: pending ? 'waiting' : 'done', failed: !!msg.error || undefined, msgId: msg.id, ...(msg.editId ? { editId: msg.editId } : {}) });
+    }
+    return msg;
+  }
+
   async agentTurn(roomId, agentId, { instruction, extra = {} } = {}) {
     const room = this.store.getRoom(roomId);
     const agent = room?.participants.find((p) => p.id === agentId);
@@ -438,17 +511,33 @@ export class RoomRunner extends EventEmitter {
     this._emit(roomId, 'typing', { agentId, name: agent.name });
     const started = Date.now();
     try {
-      const system = systemPromptFor(room, agent) + (instruction ? `\n\n지금 할 일: ${instruction}` : '');
+      const work = this._workFolder(room);
+      let system = systemPromptFor(room, agent) + (instruction ? `\n\n지금 할 일: ${instruction}` : '');
+      if (work) {
+        const lastHuman = [...room.messages].reverse().find((m) => m.author.type === 'human');
+        system += '\n\n' + workInstructions(work.path, folderContext(work.path, { mention: lastHuman?.content || '' }));
+      }
       const req = { model: agent.model, system, messages: buildAgentMessages(room, agent, (img) => this.store.readImage?.(img)) };
       const manual = agent.provider === 'manual';
       const text = manual ? await this._manual(roomId, agent, req) : await this._call(roomId, agent.provider, req);
-      return this._append(roomId, {
+      let content = (text || '').trim() || '(빈 응답)';
+      let proposed = [];
+      if (work) {
+        const parsed = parseEdits(content);
+        if (parsed.files.length) {
+          proposed = parsed.files;
+          content = parsed.clean || `파일 ${parsed.files.length}개를 고치려 해요.`;
+        }
+      }
+      const msg = this._append(roomId, {
         author: { type: 'agent', id: agent.id, name: agent.name, provider: agent.provider, model: agent.model },
-        content: (text || '').trim() || '(빈 응답)',
+        content,
         ...(manual ? { pasted: true } : {}),
         ms: Date.now() - started,
         ...extra,
       });
+      if (proposed.length) return this._proposeEdit(roomId, agent, work, proposed, msg);
+      return msg;
     } catch (err) {
       if (err.stopped) return null;
       if (err.budget) {
@@ -670,7 +759,10 @@ export class RoomRunner extends EventEmitter {
           if (state.stop) break;
           await this.agentTurn(roomId, a.id);
         }
-        if (!state.stop) this._progress(roomId, { done: r });
+        if (!state.stop) {
+          this._progress(roomId, { done: r });
+          this._emit(roomId, 'round', { done: r, rounds });
+        }
       }
     });
   }
@@ -751,12 +843,17 @@ export class RoomRunner extends EventEmitter {
           content: [plan.plan ? String(plan.plan) : '이렇게 나눠서 맡길게요.', ...assign.map((a) => `• ${a.agent.name}: ${a.task}`)].join('\n'),
         });
       }
-      for (const a of assign) {
+      const now = new Date().toISOString();
+      const task = (agent, title) => ({ id: newId('t_'), title, ownerId: agent.id, owner: agent.name, state: 'todo', createdAt: now, updatedAt: now });
+      const tasks = assign.map((a) => task(a.agent, a.task || '요청에 답하기'));
+      const mergeTask = assign.length > 1 ? task(lead, '답 종합하기') : null;
+      this._setTasks(roomId, (list) => [...list, ...tasks, ...(mergeTask ? [mergeTask] : [])]);
+      for (const [i, a] of assign.entries()) {
         if (state.stop) break;
-        await this.agentTurn(roomId, a.agent.id, { instruction: a.task ? `팀장이 맡긴 일: ${a.task}` : undefined });
+        await this._taskTurn(roomId, tasks[i], a.agent, { instruction: a.task ? `팀장이 맡긴 일: ${a.task}` : undefined });
       }
-      if (!state.stop && assign.length > 1) {
-        await this.agentTurn(roomId, lead.id, {
+      if (!state.stop && mergeTask) {
+        await this._taskTurn(roomId, mergeTask, lead, {
           instruction:
             '당신은 팀장입니다. 위 팀원들의 답을 종합해서 사용자에게 하나의 최종 답으로 정리하세요. 겹치는 내용은 합치고, 서로 다르거나 틀린 부분이 있으면 짚어서 바로잡으세요. 첫 줄에 "종합:"이라고 쓰세요.',
           extra: { kind: 'synthesis' },

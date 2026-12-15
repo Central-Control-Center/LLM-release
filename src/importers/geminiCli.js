@@ -18,6 +18,7 @@ export function parseGeminiCli(file) {
   }
   return {
     source: 'gemini-cli',
+    sessionId: (!Array.isArray(data) && data.sessionId) || null,
     project: path.basename(path.basename(path.dirname(file)) === 'chats' ? path.dirname(path.dirname(file)) : path.dirname(file)),
     startedAt: data.startTime || null,
     updatedAt: data.lastUpdated || null,

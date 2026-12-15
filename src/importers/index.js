@@ -10,6 +10,7 @@ import { parseExportFile } from './exports.js';
 import { copilotCli, parseGenericFile } from './generic.js';
 import { pi, openCode } from './moreClis.js';
 import { walk, cached, summarize, encodeId, decodeId, isInside } from './util.js';
+import { sessionStatus, waitingLine } from '../sessionStatus.js';
 
 export const LOCAL_SOURCES = [claudeCode, codex, geminiCli, copilotCli, openCode, pi];
 
@@ -28,8 +29,9 @@ function parseUploadFile(file) {
 
 export class SessionLibrary {
   // customSources: () => [{ label, path }] — folders the user registered in Settings.
-  constructor({ home = process.env.LLMCC_HOME || os.homedir(), importsDir, customSources = () => [] }) {
+  constructor({ home = process.env.LLMCC_HOME || os.homedir(), importsDir, customSources = () => [], now = () => Date.now() }) {
     this.home = home;
+    this.now = now;
     this.importsDir = importsDir;
     this.customSources = customSources;
   }
@@ -64,7 +66,7 @@ export class SessionLibrary {
       for (const file of walk(this._root(src), src.pattern)) {
         const s = cached(file, src.parse);
         if (!s || !s.messages.length) continue;
-        out.push({ ...summarize(s), id: encodeId(`${src.id}|${file}`) });
+        out.push({ ...summarize(s), ...this._live(src.id, s, file), id: encodeId(`${src.id}|${file}`) });
       }
     }
     for (const c of this._custom()) {
@@ -72,7 +74,7 @@ export class SessionLibrary {
       for (const file of walk(c.path, /\.(json|jsonl|ndjson)$/)) {
         const s = cached(file, parseGenericFile);
         if (!s || !s.messages.length) continue;
-        out.push({ ...summarize({ ...s, source: c.label || 'custom' }), id: encodeId(`custom|${file}`) });
+        out.push({ ...summarize({ ...s, source: c.label || 'custom' }), status: 'saved', id: encodeId(`custom|${file}`) });
       }
     }
     if (!source || source === 'upload' || source === 'chatgpt' || source === 'claude-ai') {
@@ -80,7 +82,7 @@ export class SessionLibrary {
         (cached(file, parseUploadFile) || []).forEach((s, i) => {
           if (!s.messages.length) return;
           if (source && source !== 'upload' && source !== s.source) return;
-          out.push({ ...summarize(s), id: encodeId(`upload|${file}#${i}`), file: path.basename(file) });
+          out.push({ ...summarize(s), status: 'saved', id: encodeId(`upload|${file}#${i}`), file: path.basename(file) });
         });
       }
     }
@@ -90,6 +92,40 @@ export class SessionLibrary {
       result = out.filter((s) => `${s.title} ${s.project || ''}`.toLowerCase().includes(needle));
     }
     return result.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  }
+
+  // Live status of a session in a CLI tool (see src/sessionStatus.js).
+  _live(source, s, file) {
+    let mtimeMs = 0;
+    try {
+      mtimeMs = fs.statSync(file).mtimeMs;
+    } catch {
+      /* gone */
+    }
+    const last = s.messages[s.messages.length - 1];
+    const status = sessionStatus({ source, lastRole: last?.role, mtimeMs }, this.now());
+    return {
+      status,
+      lastActivityAt: mtimeMs ? new Date(mtimeMs).toISOString() : s.updatedAt || null,
+      waitingFor: status === 'waiting' ? waitingLine(s.messages) : '',
+    };
+  }
+
+  // → { kind, file, session } for a session in a local tool's folder, or null.
+  locate(id) {
+    let decoded;
+    try {
+      decoded = decodeId(id);
+    } catch {
+      return null;
+    }
+    const sep = decoded.indexOf('|');
+    const kind = decoded.slice(0, sep);
+    const file = decoded.slice(sep + 1);
+    const src = LOCAL_SOURCES.find((s) => s.id === kind);
+    if (!src || !isInside(file, this._root(src))) return null;
+    const session = cached(file, src.parse);
+    return session ? { kind, file, session } : null;
   }
 
   get(id) {
@@ -117,7 +153,8 @@ export class SessionLibrary {
     }
     const src = LOCAL_SOURCES.find((s) => s.id === kind);
     if (!src || !isInside(rest, this._root(src))) return null; // never read outside known folders
-    return done(cached(rest, src.parse));
+    const s = cached(rest, src.parse);
+    return s ? { ...done(s), ...this._live(kind, s, rest) } : null;
   }
 
   saveUpload(name, buffer) {

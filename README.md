@@ -33,9 +33,9 @@
 
 ## 설치
 
-- **Mac**: [Releases](https://github.com/LLM-control-center/service-release/releases/latest)에서 `LLM-Control-Center-mac.dmg`를 받아 응용 프로그램 폴더로 옮기면 돼요. 서버가 앱 안에서 돌고, 데이터는 `~/Library/Application Support/LLM Control Center/data`에 저장돼요.
-- **Android**: 같은 곳의 `LLM-Control-Center-android.apk`. 휴대폰은 CLI를 돌릴 수 없어서 Mac 앱에 붙는 클라이언트예요. Mac 앱 메뉴 **휴대폰 연결…**에서 "휴대폰에서 접속 허용"을 켜고, 나온 주소와 6자리 코드를 입력하면 Mac의 화면을 그대로 써요. 코드는 10분 동안 한 번만 쓸 수 있고 5번 틀리면 30초 잠겨요. "연결된 휴대폰 모두 끊기"는 접속 토큰을 바꿔요. 같은 Wi-Fi에서는 HTTP라 내용이 암호화되지 않으니, 밖에서 쓰거나 공용 Wi-Fi라면 Tailscale 주소(100.x)를 쓰세요.
-- 설치 파일 빌드: `desktop/`(Electron, `npm run dist`)와 `android/`(Gradle). 공개 저장소에서 `vX.Y.Z` 태그를 올리면 GitHub Actions가 둘 다 빌드해 Release에 올려요(`release/workflows/build.yml`).
+- **Mac**: [Releases](https://github.com/LLM-control-center/service-release/releases/latest)에서 Apple Silicon Mac은 `LLM-Control-Center-mac-arm64.dmg`, Intel Mac은 `LLM-Control-Center-mac-x64.dmg`를 받아 응용 프로그램 폴더로 옮기면 돼요. 서버가 앱 안에서 돌고, 데이터는 `~/Library/Application Support/LLM Control Center/data`에 저장돼요.
+- **휴대폰 앱(iPhone·Android)**: Android는 같은 곳의 `LLM-Control-Center-android.apk`, iPhone은 TestFlight로 받아요. 휴대폰 앱은 Mac 없이도 혼자 동작해요. 무료 키(Gemini, Groq, OpenRouter :free)나 Claude·OpenAI 키를 넣으면 휴대폰에서 바로 대화하고, 계정 동기화로 Mac과 대화방·기록을 나눠요. Mac에 연결하면(Mac 앱 메뉴 **휴대폰 연결…**에서 "휴대폰에서 접속 허용"을 켜고 주소와 6자리 코드 입력) 세션 실시간 상태, 내 차례, 작업 보드, 파일 수정 허락까지 휴대폰에서 봐요. 코드는 10분 동안 한 번만 쓸 수 있고 5번 틀리면 30초 잠겨요. 같은 Wi-Fi에서는 HTTP라 내용이 암호화되지 않으니, 밖에서 쓰거나 공용 Wi-Fi라면 Tailscale 주소(100.x)를 쓰세요.
+- 설치 파일 빌드: `desktop/`(Electron, `npm run dist`)와 `mobile/`(Expo, iPhone·Android). 공개 저장소에서 `vX.Y.Z` 태그를 올리면 GitHub Actions가 같은 버전으로 모두 빌드해 Release에 올리고, iPhone 빌드는 TestFlight로 보내요(`release/workflows/build.yml`).
 
 ## 코드로 실행
 
@@ -110,6 +110,8 @@ npm run relay
 
 UI는 `public/`의 정적 파일일 뿐이고 모든 기능은 `/api/*` REST + SSE(`/api/rooms/:id/events`)로 열려 있어서, 나중에 모바일 앱은 같은 API를 쓰는 클라이언트로 붙이면 됩니다. 웹 UI도 좁은 화면에서는 세로로 쌓이는 반응형입니다.
 
+세션 실시간 상태, 내 차례 알림, 작업 보드, 실제 작업 모드(허락한 폴더에서 파일 수정 허락받기) API는 [docs/api.md](docs/api.md)에 정리돼 있어요.
+
 ## 세션을 읽어 오는 위치
 
 | 출처 | 위치 |
@@ -143,7 +145,7 @@ src/store.js              JSON 파일 저장소
 src/importers/            Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode, pi, 내보내기, 범용 파서
 public/                   웹 UI (빌드 없는 바닐라 JS)
 desktop/                  Mac 앱(Electron): 서버 내장, 휴대폰 연결(페어링 코드)
-android/                  Android 앱: Mac 앱에 붙는 WebView 클라이언트
+mobile/                   휴대폰 앱(Expo): iPhone·Android, Mac 없이 동작 + Mac 연결
 release/                  공개 저장소용 설치 파일 빌드 워크플로와 릴리스 안내
 test/                     node:test 테스트와 샘플 세션 파일
 ```

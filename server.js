@@ -11,6 +11,9 @@ import { RoomRunner, makeRoom, makeParticipant } from './src/rooms.js';
 import { SessionLibrary } from './src/importers/index.js';
 import { makeGuard, SECURITY_HEADERS, isLoopback } from './src/security.js';
 import { SyncEngine } from './src/sync/engine.js';
+import { Notifier } from './src/notify.js';
+import { EditStore, editSummary, workPrefs, checkFolder, allowedFolder } from './src/work.js';
+import { resumeCommand, openInTerminal } from './src/sessionStatus.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -29,11 +32,17 @@ export function createApp({
   syncKdf,
   deviceName,
   token = process.env.LLMCC_TOKEN || '',
+  opener = openInTerminal, // (command) → { opened, reason? }: opens a session in its own tool
+  notifyFetch, // fetch used for ntfy pushes (tests pass a fake)
+  livePoll = true, // watch session files for status changes in the background
   allowedHosts = (process.env.LLMCC_ALLOWED_HOSTS || '').split(',').filter(Boolean),
 } = {}) {
   const guard = makeGuard({ token, allowedHosts });
   const store = new Store(dataDir);
+  const edits = new EditStore(path.join(dataDir, 'edits'));
+  const notifier = new Notifier({ store, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
   const runner = new RoomRunner(store, {
+    edits,
     ...(chatFn ? { chatFn } : {}),
     ...(limits ? { limits } : {}),
     // AIs connected right now (mock excluded), best first; used for auto participants.
@@ -63,9 +72,110 @@ export function createApp({
   });
   const getSession = (id) => (String(id).startsWith('r_') ? sync.remoteSession(id) : library.get(id));
 
+  // ---- app-wide event stream (/api/events): notifications, inbox, session status ----
+  const eventClients = new Set();
+  const broadcast = (type, data) => {
+    for (const res of eventClients) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  const inboxChanged = () => broadcast('inbox', { changed: true });
+  notifier.on('notify', (n) => broadcast('notify', n));
+  const subj = (name) => {
+    const c = String(name).charCodeAt(String(name).length - 1);
+    return name + (c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 ? '이' : '가');
+  };
+
+  const runStarted = new Map(); // roomId -> { at, msgCount }
   runner.on('event', ({ roomId, type, data }) => {
     for (const res of sseClients.get(roomId) || []) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    const room = () => store.getRoom(roomId);
+    if (type === 'status') {
+      if (data.running && !runStarted.has(roomId)) runStarted.set(roomId, { at: Date.now(), count: room()?.messages.length || 0 });
+      if (!data.running && runStarted.has(roomId)) {
+        const { at, count } = runStarted.get(roomId);
+        runStarted.delete(roomId);
+        const r = room();
+        if (!r) return;
+        const fresh = r.messages.slice(count);
+        const failed = fresh.filter((m) => m.error);
+        if (failed.length) notifier.notify({ kind: 'failed', title: `${r.title}: ${subj(failed[0].author.name)} 실패했어요`, body: '대화방에서 다시 보내거나 빼고 이어갈 수 있어요', roomId });
+        else if (Date.now() - at >= 20000 && fresh.some((m) => m.author.type === 'agent')) notifier.notify({ kind: 'done', title: `${r.title}: 맡긴 일이 끝났어요`, roomId });
+      }
+      inboxChanged();
+    } else if (type === 'message' && data.kind === 'manual') {
+      const r = room();
+      notifier.notify({ kind: 'waiting', title: `${subj(data.author.name)} 내 답을 기다려요`, body: r?.title || '', roomId, key: `manual:${data.requestId}` });
+    } else if (type === 'edit' && data.state === 'pending') {
+      notifier.notify({ kind: 'waiting', title: `${subj(data.agent.name)} 파일 ${data.files.length}개를 고치려 해요`, body: `${data.roomTitle} · 허락이 필요해요`, roomId, key: `edit:${data.id}` });
+      inboxChanged();
+    } else if (type === 'edit' || type === 'tasks') inboxChanged();
+    else if (type === 'round') {
+      const r = room();
+      notifier.notify({ kind: 'rounds', title: `${r?.title || '대화방'}: AI끼리 ${data.done}/${data.rounds} 라운드`, roomId });
+    }
   });
+
+  // Session files of other tools: status changes → event stream, "waiting" → notification.
+  const lastStatus = new Map();
+  let primed = false;
+  const pollSessions = () => {
+    let list;
+    try {
+      list = library.list();
+    } catch {
+      return;
+    }
+    let changed = false;
+    for (const s of list) {
+      if (s.status === 'saved') continue;
+      const prev = lastStatus.get(s.id);
+      if (prev === s.status) continue;
+      lastStatus.set(s.id, s.status);
+      if (!primed) continue;
+      changed = true;
+      broadcast('session-status', { id: s.id, status: s.status });
+      if (s.status === 'waiting' && prev === 'working') {
+        notifier.notify({ kind: 'waiting', title: `${SOURCE_LABEL[s.source] || s.source} 세션이 내 답을 기다려요`, body: s.title, sessionId: s.id, key: `session:${s.id}:${s.lastActivityAt}` });
+      }
+    }
+    primed = true;
+    if (changed) inboxChanged();
+  };
+  const timers = [];
+  if (livePoll) {
+    pollSessions();
+    timers.push(setInterval(pollSessions, 10000));
+    timers.push(setInterval(() => notifier.tick(), 60000));
+    for (const t of timers) t.unref?.();
+  }
+
+  // What needs the person: approvals, things waiting for an answer, the task boards.
+  const inbox = () => {
+    const approvals = edits.list({ state: 'pending' }).map((e) => {
+      const s = editSummary(e);
+      return { id: s.id, roomId: s.roomId, roomTitle: s.roomTitle, agent: s.agent.name, folder: s.folder, files: s.files, state: s.state, createdAt: s.createdAt };
+    });
+    const waiting = library
+      .list()
+      .filter((s) => s.status === 'waiting')
+      .slice(0, 20)
+      .map((s) => ({ kind: 'session', id: s.id, title: s.title, source: s.source, waitingFor: s.waitingFor, since: s.lastActivityAt }));
+    const tasks = [];
+    const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    for (const r of store.listRooms()) {
+      for (const id of runner.status(r.id).waiting) {
+        const full = store.getRoom(r.id);
+        const m = full?.messages.find((x) => x.requestId === id);
+        waiting.push({ kind: 'room', id, roomId: r.id, title: r.title, waitingFor: m ? `${m.author.name}의 답을 붙여 넣어 주세요` : '', since: m?.createdAt || r.updatedAt });
+      }
+      for (const t of r.tasks || []) {
+        if (t.state !== 'done' || t.updatedAt > dayAgo) {
+          tasks.push({ roomId: r.id, roomTitle: r.title, id: t.id, title: t.title, owner: t.owner, state: t.state, ...(t.failed ? { failed: true } : {}), updatedAt: t.updatedAt });
+        }
+      }
+    }
+    tasks.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    return { approvals, waiting, tasks: tasks.slice(0, 50) };
+  };
   // Jobs cut off by the last shutdown can be resumed from the room.
   runner.recover();
 
@@ -177,6 +287,94 @@ export function createApp({
       return send(res, 200, { ok: true });
     }
 
+    // ---- app-wide events, inbox, notifications ----
+    if (p === '/api/events' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      res.write(`event: hello\ndata: {}\n\n`);
+      eventClients.add(res);
+      const ping = setInterval(() => res.write(': ping\n\n'), 25000);
+      req.on('close', () => {
+        clearInterval(ping);
+        eventClients.delete(res);
+      });
+      return;
+    }
+    if (p === '/api/inbox' && req.method === 'GET') return send(res, 200, inbox());
+    if (p === '/api/notifications' && req.method === 'GET') return send(res, 200, notifier.list(url.searchParams.get('since')));
+    if (p === '/api/notify' && req.method === 'GET') return send(res, 200, notifier.prefs());
+    if (p === '/api/notify' && req.method === 'PUT') {
+      try {
+        return send(res, 200, notifier.setPrefs(await readJson(req)));
+      } catch (err) {
+        return send(res, 400, { error: err.message });
+      }
+    }
+    if (p === '/api/notify/test' && req.method === 'POST') {
+      return send(res, 200, notifier.notify({ kind: 'test', title: '알림이 잘 와요', body: 'LLM Control Center 알림 시험이에요', test: true }));
+    }
+
+    // ---- 실제 작업 모드 ----
+    if (p === '/api/work' && req.method === 'GET') {
+      const w = workPrefs(store.getSettings());
+      return send(res, 200, { ...w, folders: w.folders.map((f) => ({ ...f, exists: fs.existsSync(f.path) })) });
+    }
+    if (p === '/api/work' && req.method === 'PUT') {
+      const body = await readJson(req);
+      const w = workPrefs(store.getSettings());
+      if (typeof body.enabled === 'boolean') w.enabled = body.enabled;
+      store.saveSettings({ WORK: w });
+      return send(res, 200, w);
+    }
+    if (p === '/api/work/folders' && (req.method === 'POST' || req.method === 'DELETE')) {
+      const body = await readJson(req);
+      const w = workPrefs(store.getSettings());
+      if (req.method === 'DELETE') {
+        w.folders = w.folders.filter((f) => f.path !== body.path);
+      } else {
+        let real;
+        try {
+          real = checkFolder(body.path, { home });
+        } catch (err) {
+          return send(res, 400, { error: err.message });
+        }
+        const write = body.write !== false;
+        const existing = w.folders.find((f) => f.path === real);
+        if (existing) existing.write = write;
+        else w.folders.push({ path: real, write, addedAt: new Date().toISOString() });
+        if (body.enable) w.enabled = true;
+      }
+      store.saveSettings({ WORK: w });
+      return send(res, 200, w);
+    }
+    if (p === '/api/approvals' && req.method === 'GET') {
+      const list = edits.list({ roomId: url.searchParams.get('roomId') || undefined, state: url.searchParams.get('state') || undefined });
+      return send(res, 200, list.map(editSummary));
+    }
+    if ((g = m(/^\/api\/approvals\/(e_[0-9a-f]{12})$/))) {
+      if (req.method === 'GET') {
+        const e = edits.get(g[1]);
+        return e ? send(res, 200, { ...editSummary(e), files: e.files.map((f) => ({ ...f, created: f.before == null })) }) : send(res, 404, { error: 'not found' });
+      }
+      if (req.method === 'POST') {
+        const body = await readJson(req);
+        const e0 = edits.get(g[1]);
+        if (!e0) return send(res, 404, { error: '허락 요청을 찾지 못했어요' });
+        let e;
+        try {
+          e = edits.decide(g[1], body.decision, allowedFolder(workPrefs(store.getSettings()), e0.folder));
+        } catch (err) {
+          const after = edits.get(g[1]);
+          if (after) runner.editDecided(after);
+          return send(res, err.status || (after?.state === 'conflict' ? 409 : 400), { error: err.message, approval: editSummary(after) });
+        }
+        runner.editDecided(e);
+        const n = e.files.length;
+        const text = { applied: `${e.agent.name}의 제안대로 파일 ${n}개를 고쳤어요.`, rejected: `${e.agent.name}의 파일 수정 제안을 거절했어요. 파일은 그대로예요.`, reverted: `고쳤던 파일 ${n}개를 원래대로 되돌렸어요.` }[e.state];
+        if (text && store.getRoom(e.roomId)) runner.addSystemMessage(e.roomId, text, '실제 작업 모드');
+        return send(res, 200, editSummary(e));
+      }
+    }
+
     // ---- rooms ----
     if (p === '/api/rooms' && req.method === 'GET') return send(res, 200, store.listRooms());
     if (p === '/api/rooms' && req.method === 'POST') {
@@ -208,9 +406,18 @@ export function createApp({
         if (typeof body.coverageCheck === 'boolean') room.coverageCheck = body.coverageCheck;
         if (body.followUpRounds !== undefined) room.followUpRounds = Math.max(0, Math.min(10, Number(body.followUpRounds) || 0));
         if (body.clearMessages) room.messages = [];
+        if (body.workFolder !== undefined) {
+          if (!body.workFolder) delete room.workFolder;
+          else if (!allowedFolder(workPrefs(store.getSettings()), body.workFolder)) return send(res, 400, { error: '설정 > 실제 작업 모드에서 허락한 폴더만 고를 수 있어요' });
+          else room.workFolder = body.workFolder;
+        }
         store.saveRoom(room);
         return send(res, 200, room);
       }
+    }
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/tasks$/)) && req.method === 'GET') {
+      const room = store.getRoom(g[1]);
+      return room ? send(res, 200, room.tasks || []) : send(res, 404, { error: 'room not found' });
     }
     if ((g = m(/^\/api\/rooms\/([\w-]+)\/events$/))) {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -368,6 +575,20 @@ export function createApp({
       const s = getSession(g[1]);
       return s ? send(res, 200, s) : send(res, 404, { error: 'session not found' });
     }
+    // Reopen a session in the tool it came from (Terminal + the tool's resume command).
+    if ((g = m(/^\/api\/sessions\/([\w.-]+)\/open$/)) && req.method === 'POST') {
+      const loc = library.locate(g[1]);
+      if (!loc) return send(res, 404, { error: 'session not found' });
+      const rc = resumeCommand(loc.kind, loc.file, loc.session);
+      if (!rc) return send(res, 200, { opened: false, reason: '이 도구는 다시 열기를 지원하지 않아요' });
+      let r;
+      try {
+        r = await opener(rc.command);
+      } catch (err) {
+        r = { opened: false, reason: err.message };
+      }
+      return send(res, 200, { ...rc, ...r });
+    }
     // Continue an imported session in a room: its transcript becomes the room's history.
     if ((g = m(/^\/api\/sessions\/([\w.-]+)\/to-room$/)) && req.method === 'POST') {
       const s = getSession(g[1]);
@@ -405,7 +626,8 @@ export function createApp({
       else res.end();
     });
   });
-  return { server, store, runner, library, sync };
+  server.on('close', () => timers.forEach(clearInterval));
+  return { server, store, runner, library, sync, notifier, edits, pollSessions, inbox };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
