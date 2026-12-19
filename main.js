@@ -50,18 +50,50 @@ if (faqLd) {
   });
 }
 
-// Installers exist for Mac (and Android as a client): say so on other systems instead of hiding it.
+// Installers exist for Mac, iPhone (TestFlight) and Android: say so on other systems instead of hiding it.
 const note = document.getElementById('os-note');
 const ua = navigator.userAgent;
 if (note) {
   if (/Android/i.test(ua)) {
-    note.textContent = 'Android 앱은 Mac 앱에 연결해서 써요. Mac에 먼저 설치한 뒤 아래 설치 안내의 Android용 파일을 받으세요.';
+    note.textContent = 'Android 앱은 Mac 없이도 써요. 아래 설치 안내에서 Android용 파일을 받으세요.';
     note.hidden = false;
   } else if (/iPhone|iPad/i.test(ua)) {
-    note.textContent = 'iPhone 앱은 아직 없어요. Mac에서 이 페이지를 열어 설치해 주세요.';
+    note.textContent = 'iPhone 앱은 TestFlight로 설치해요. 아래 설치 안내의 iPhone용 버튼을 누르세요.';
     note.hidden = false;
   } else if (/Windows|Linux/i.test(ua) && !/Mac/i.test(ua)) {
-    note.textContent = '설치 파일은 지금 Mac용만 있어요. Windows·Linux에서는 Node.js 20으로 코드를 받아 실행할 수 있어요.';
+    note.textContent = '설치 파일은 Mac, iPhone, Android용이 있어요. Windows·Linux에서는 Node.js 20으로 코드를 받아 실행할 수 있어요.';
     note.hidden = false;
   }
+}
+
+// Mac downloads come per chip. Put the one that fits this Mac first (blue).
+// Chrome/Edge report the CPU architecture; Safari doesn't, so fall back to the
+// WebGL renderer name ("Apple M…"/"Apple GPU" vs "Intel…"). Unknown → Apple Silicon first.
+const macDownloads = document.getElementById('mac-downloads');
+async function detectMacArch() {
+  try {
+    if (navigator.userAgentData?.getHighEntropyValues) {
+      const { architecture } = await navigator.userAgentData.getHighEntropyValues(['architecture']);
+      if (architecture === 'arm') return 'arm64';
+      if (architecture === 'x86') return 'x64';
+    }
+  } catch {}
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    const ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : '';
+    if (/Apple (M\d|GPU)/i.test(renderer)) return 'arm64';
+    if (/Intel|AMD|Radeon/i.test(renderer)) return 'x64';
+  } catch {}
+  return null;
+}
+if (macDownloads && /Mac/i.test(navigator.userAgent) && !/iPhone|iPad/i.test(navigator.userAgent)) {
+  detectMacArch().then((arch) => {
+    if (arch !== 'x64') return;
+    const intel = macDownloads.querySelector('[data-arch="x64"]');
+    const silicon = macDownloads.querySelector('[data-arch="arm64"]');
+    macDownloads.prepend(intel);
+    intel.classList.replace('btn-secondary', 'btn-primary');
+    silicon.classList.replace('btn-primary', 'btn-secondary');
+  });
 }
