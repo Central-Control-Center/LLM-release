@@ -51,7 +51,7 @@ same result.
 | `room/<roomId>/f/<field>` | one room field (`title`, `topic`, `participants`, `mode`, …). Not `id`, `messages`, `updatedAt`. |
 | `room/<roomId>/m/<messageId>` | one message object; `del` removes it. Messages are shown sorted by `createdAt`, then `id`. |
 | `room/<roomId>` | `del: true` only — room deleted. Room records older than the tombstone are ignored. |
-| `setting/<KEY>` | `OPENAI_BASE_URL`; API keys only when the user turns on "API 키도 동기화" on that device. Paths and local addresses never sync. |
+| `setting/<KEY>` | `OPENAI_BASE_URL`, `INSTRUCTIONS`, `AI_INSTRUCTIONS` (지침); API keys only when the user turns on "API 키도 동기화" on that device. Paths and local addresses never sync. |
 | `image/<imageId>` | `{ mime, data(base64) }` — a pasted picture referenced by `message.images[].id`. |
 | `session/<deviceId>/<hash>` | snapshot of a CLI / app session on that device: `{ source, title, project, startedAt, updatedAt, device, messageCount, truncated, messages:[{role, content, timestamp}] }`. Read-only on other devices. |
 
@@ -71,12 +71,15 @@ All bodies JSON. Authenticated calls send `Authorization: Bearer <token>`.
 | GET | `/v1/devices` | | `{ devices: [{ id, name, createdAt, lastSeenAt, current }] }` |
 | DELETE | `/v1/devices/:id` | | revoke another device |
 | POST | `/v1/account/password` | `{ authKey, newAuthKey, newSalt, newKdf, newWrappedKey }` | `{ keyEpoch, cursor }` — key rotation: clears the log, logs out other devices; the caller re-uploads everything under the new key |
-| POST | `/v1/ops` | `{ keyEpoch, ops: [{ id, blob }] }` | `{ ops: [{ id, seq }], last }` — `id` is a client-chosen unique id, so retries are safe |
+| POST | `/v1/ops` | `{ keyEpoch, ops: [{ id, blob, r? }] }` | `{ ops: [{ id, seq }], last }` — `id` is a client-chosen unique id, so retries are safe. `r` (hub only) is an opaque tag: the hub drops the older op with the same tag, used for session snapshots |
+| POST | `/v1/account/delete` | `{ authKey }` | hub only: removes the account and everything stored for it |
 | GET | `/v1/ops?after=<seq>&wait=<0-30>` | | `{ ops: [{ seq, id, deviceId, blob, at }], last, more }` — with `wait`, long-polls until something new arrives |
 
 Pull responses also carry `keyEpoch`; if it differs from the client's, the account key was rotated and the client must log in again. Push with an old `keyEpoch` returns 409.
 
-Sign-up: the first account is open; later accounts must send `invite` matching the relay's `RELAY_INVITE`. Logins are throttled per account and per IP (429). `kdf.iter` must be ≥ 100000.
+Two servers speak this API: the central hub (`relay-worker/hub.js`, the app's default, address built in as `HUB_URL`) and the self-hosted relay (`npm run relay`). The hub adds a live link, see [hub-protocol.md](hub-protocol.md).
+
+Sign-up: open on the hub (5 per hour per network). On a self-hosted relay the first account is open; later accounts must send `invite` matching the relay's `RELAY_INVITE`. Logins are throttled per account and per IP (429). `kdf.iter` must be ≥ 100000.
 
 Usernames: lowercase `a-z 0-9 . _ @ + -`, 3–64 chars.
 
@@ -93,7 +96,7 @@ Usernames: lowercase `a-z 0-9 . _ @ + -`, 3–64 chars.
 1. Local change → compare with the last value sent for that key → new record with a fresh `t` → outbox (one entry per key, newest wins).
 2. Push: encrypt outbox into blobs (≤ 2 MB each), `POST /v1/ops`, drop sent entries.
 3. Pull: `GET /v1/ops?after=cursor`, skip own `deviceId`, decrypt, apply records whose `t` is larger than the local clock for that key, advance `cursor`.
-4. Keep a long-poll open (`wait=25`) so changes from other devices appear within about a second.
+4. Keep a long-poll open (`wait=25`) so changes from other devices appear within about a second. On the hub, use the live link's `ops` message instead of long-polling.
 
 A mobile app does the same with its own local database; the record keys and
 values above are its data model.

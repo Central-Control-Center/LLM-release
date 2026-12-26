@@ -24,14 +24,20 @@ export type Approval = {
   roomTitle: string;
   agent: string;
   folder: string;
-  files: { path: string; added: number; removed: number }[];
-  state?: 'pending' | 'applied' | 'rejected' | 'reverted';
+  files: { path: string; added: number; removed: number; created?: boolean }[];
+  state?: 'pending' | 'applied' | 'rejected' | 'reverted' | 'conflict';
   createdAt: string;
+  decidedAt?: string | null;
+  by?: string | null; // the phone that answered, null = the computer itself
+  conflict?: string[];
 };
+export type FileDiff = { path: string; created: boolean; added: number; removed: number; lines: { k: '+' | '-' | ' ' | '…'; s: string }[]; more: number };
 export type WaitingItem = { kind: 'session' | 'room'; id: string; title: string; source?: string; roomId?: string; waitingFor?: string; since?: string };
 export type TaskItem = { roomId: string; roomTitle: string; id: string; title: string; owner: string; state: 'todo' | 'doing' | 'waiting' | 'done'; failed?: boolean; updatedAt?: string };
 export type Inbox = { approvals: Approval[]; waiting: WaitingItem[]; tasks: TaskItem[] };
 export type MacLink = { base: string; token: string; name: string };
+export type MacAccount = { status: string; plan: string; model: string; expired: boolean };
+export type MacLogin = { step: 'idle' | 'install' | 'browser' | 'check' | 'done' | 'error'; installing: boolean; url: string; takesCode: boolean; codeSent: boolean; from: string; error: string };
 
 export const DEFAULT_PORT = 4317;
 
@@ -123,7 +129,35 @@ export class MacClient {
       throw err;
     }
   }
+  // 휴대폰에서 Mac의 Claude 로그인 (Figma M14). Older Mac apps answer 404: null.
+  async claudeAccount(): Promise<MacAccount | null> {
+    try {
+      return await this.get('/api/accounts/claude-cli');
+    } catch (err: any) {
+      if (err.status === 404) return null;
+      throw err;
+    }
+  }
+  claudeLogin(): Promise<MacLogin> {
+    return this.get('/api/accounts/claude-cli/login');
+  }
+  startClaudeLogin(): Promise<MacLogin> {
+    return req(this.link.base, '/api/accounts/claude-cli/login', { method: 'POST', body: { from: 'phone' }, token: this.link.token, fetchImpl: this.fetchImpl });
+  }
+  // The one-time code only works with the secret the Mac's waiting Claude Code holds, and is not kept.
+  sendClaudeCode(code: string): Promise<MacLogin> {
+    return req(this.link.base, '/api/accounts/claude-cli/login/code', { method: 'POST', body: { code }, token: this.link.token, fetchImpl: this.fetchImpl });
+  }
+  cancelClaudeLogin(): Promise<MacLogin> {
+    return req(this.link.base, '/api/accounts/claude-cli/login', { method: 'DELETE', token: this.link.token, fetchImpl: this.fetchImpl });
+  }
   async decide(id: string, decision: 'approve' | 'reject' | 'revert'): Promise<Approval> {
-    return req(this.link.base, `/api/approvals/${encodeURIComponent(id)}`, { method: 'POST', body: { decision }, token: this.link.token, fetchImpl: this.fetchImpl });
+    const e: any = await req(this.link.base, `/api/approvals/${encodeURIComponent(id)}`, { method: 'POST', body: { decision }, token: this.link.token, fetchImpl: this.fetchImpl });
+    return { ...e, agent: e.agent?.name ?? e.agent, by: e.by?.name ?? null, decidedAt: e.updatedAt };
+  }
+  async diff(id: string): Promise<FileDiff[]> {
+    const { files } = await this.get(`/api/approvals/${encodeURIComponent(id)}?view=diff`);
+    if (!Array.isArray(files?.[0]?.lines)) throw new Error('컴퓨터 앱을 새 버전으로 바꾸면 여기서도 볼 수 있어요');
+    return files;
   }
 }

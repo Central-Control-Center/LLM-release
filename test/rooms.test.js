@@ -158,8 +158,8 @@ test('lead mode: lead assigns parts, assignees answer, lead merges', async () =>
   );
   const { run } = await runner.handleHuman(room.id, '로그인 기능 만들고 설명해줘');
   await run;
-  assert.deepEqual(calls, ['Gemini:plan', 'Codex:팀장이 맡긴 일: 코드 작성', 'Gemini:팀장이 맡긴 일: 설명 정리', calls[3]]);
-  assert.match(calls[3], /^Gemini:당신은 팀장입니다/);
+  assert.deepEqual(calls, ['Gemini:plan', 'Codex:진행 담당이 맡긴 일: 코드 작성', 'Gemini:진행 담당이 맡긴 일: 설명 정리', calls[3]]);
+  assert.match(calls[3], /^Gemini:당신은 진행 담당입니다/);
   const msgs = store.getRoom(room.id).messages;
   assert.equal(msgs[1].kind, 'plan');
   assert.match(msgs[1].content, /• Codex: 코드 작성\n• Gemini: 설명 정리/);
@@ -342,7 +342,7 @@ test('copy & paste members (Pickle, Muse): prompt to copy, pasted reply, skip, s
   const { run } = await planner.handleHuman(room.id, '다음 주 일정이랑 예산 합계');
   const ask = await turn;
   assert.equal(ask.author.name, '피클');
-  assert.match(ask.prompt, /팀장이 맡긴 일: 일정 정리/);
+  assert.match(ask.prompt, /진행 담당이 맡긴 일: 일정 정리/);
   assert.match(ask.prompt, /다음 주 일정이랑 예산 합계/);
   assert.deepEqual(planner.status(room.id).waiting, [ask.requestId]);
   const museTurn = next();
@@ -371,4 +371,53 @@ test('copy & paste members (Pickle, Muse): prompt to copy, pasted reply, skip, s
   await r2;
   assert.match(store.getRoom(room.id).messages.at(-1).content, /멈춰서 건너뛰었어요/);
   assert.deepEqual(planner.status(room.id).waiting, []);
+});
+
+test('room rules reach every AI, lead rules only the lead; changes leave a note; AI draft', async () => {
+  const seen = [];
+  const { server } = createApp({
+    available: async () => [],
+    dataDir: tmp(),
+    home: path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'home'),
+    chatFn: async (_p, req) => {
+      seen.push(req.system);
+      return req.system.includes('방 규칙" 초안') ? '1. 결론부터 쓰기\n- 숫자는 출처와 함께\n\n' : 'ok';
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const j = async (method, url, body) => {
+    const res = await fetch(base + url, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    return { status: res.status, body: await res.json() };
+  };
+  try {
+    const { body: room } = await j('POST', '/api/rooms', { title: '여행', mode: 'all', participants: [{ name: 'A' }, { name: 'B' }] });
+    const draft = (await j('POST', `/api/rooms/${room.id}/rules/draft`)).body;
+    assert.equal(draft.draft, '결론부터 쓰기\n숫자는 출처와 함께');
+    assert.equal((await j('GET', `/api/rooms/${room.id}`)).body.rules, '', 'a draft is not saved');
+
+    const long = 'x'.repeat(2000);
+    const saved = (await j('PATCH', `/api/rooms/${room.id}`, { rules: ' 결론부터 세 줄\n\n숫자는 출처와 함께 ', leadRules: `마칠 때 결론 한 줄\n${long}` })).body;
+    assert.equal(saved.rules, '결론부터 세 줄\n숫자는 출처와 함께');
+    assert.ok(saved.leadRules.length <= 800);
+    assert.equal(saved.messages.length, 0, 'an empty room gets no note');
+
+    seen.length = 0;
+    await j('POST', `/api/rooms/${room.id}/messages`, { content: '안녕' });
+    for (let i = 0; i < 50 && seen.length < 2; i++) await new Promise((ok) => setTimeout(ok, 20));
+    const [a, b] = [seen.find((s) => s.includes('"A"')), seen.find((s) => s.includes('"B"'))];
+    assert.match(a, /- 결론부터 세 줄\n- 숫자는 출처와 함께/);
+    assert.match(b, /- 결론부터 세 줄/);
+    assert.match(a, /진행 지침/, 'A is the lead (first AI)');
+    assert.doesNotMatch(b, /진행 지침/);
+
+    for (let i = 0; i < 50 && (await j('GET', `/api/rooms/${room.id}`)).body.messages.length < 3; i++) await new Promise((ok) => setTimeout(ok, 20));
+    const changed = (await j('PATCH', `/api/rooms/${room.id}`, { rules: '결론부터', leadRules: '' })).body;
+    assert.match(changed.messages.at(-1).content, /방 규칙과 진행 지침을 바꿨어요/);
+    // saving the same text again adds no note
+    const again = (await j('PATCH', `/api/rooms/${room.id}`, { rules: '결론부터' })).body;
+    assert.equal(again.messages.length, changed.messages.length);
+  } finally {
+    server.close();
+  }
 });

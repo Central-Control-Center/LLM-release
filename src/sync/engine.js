@@ -18,10 +18,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { deriveKeys, randomSalt, newMasterKey, wrapKey, unwrapKey, encryptBatch, decryptBatch, KDF_DEFAULT } from './crypto.js';
+import { LiveLink } from './live.js';
 
-export const SECRET_SETTING_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'HF_TOKEN'];
+export const SECRET_SETTING_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'HF_TOKEN', 'EXAONE_API_KEY', 'NVIDIA_API_KEY'];
 // Paths and local server addresses differ per device, so they never sync.
-export const SHARED_SETTING_KEYS = ['OPENAI_BASE_URL'];
+// INSTRUCTIONS / AI_INSTRUCTIONS: 내 기본 지침 and AI별 기본 지침 (src/rooms.js), same on every device.
+export const SHARED_SETTING_KEYS = ['OPENAI_BASE_URL', 'INSTRUCTIONS', 'AI_INSTRUCTIONS'];
+
+// The hub everyone's devices meet at (relay-worker/, docs/hub-protocol.md). Built in, so nobody types an address.
+export const HUB_URL = process.env.LLMCC_HUB || 'https://relay.llm-control-center.project-hh.com';
+// Keys that cost money per use: not sent to other devices unless picked.
+export const PAID_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'];
 
 const ROOM_SKIP_FIELDS = new Set(['id', 'messages', 'updatedAt']);
 const hash = (v) => crypto.createHash('sha1').update(JSON.stringify(v ?? null)).digest('base64url');
@@ -54,13 +61,16 @@ const SESSION_BYTES = 1500 * 1024;
 const SESSIONS_PER_TICK = 25;
 
 export class SyncEngine {
-  constructor({ store, dir, fetchImpl = globalThis.fetch, deviceName = os.hostname(), localSessions = null, onRemoteChange = () => {}, kdf = KDF_DEFAULT, live = true }) {
+  constructor({ store, dir, fetchImpl = globalThis.fetch, deviceName = os.hostname(), localSessions = null, onRemoteChange = () => {}, onLive = () => {}, kdf = KDF_DEFAULT, live = true, WebSocketImpl = globalThis.WebSocket }) {
     this.store = store;
     this.dir = dir;
     this.fetch = fetchImpl;
     this.deviceName = deviceName;
     this.localSessions = localSessions; // { list(), get(id) } — the device's session library
     this.onRemoteChange = onRemoteChange; // ({ rooms:Set, settings:bool, sessions:bool })
+    this.onLive = onLive; // (type: 'state' | 'devices' | 'message' | 'gone', ...) — live link to the hub, src/hubAnswer.js
+    this.WS = WebSocketImpl;
+    this.link = null; // LiveLink while signed in to a server that has one
     this.kdf = kdf;
     this.live = live;
     fs.mkdirSync(path.join(dir, 'sessions'), { recursive: true });
@@ -97,7 +107,7 @@ export class SyncEngine {
     return !!this.account;
   }
   get options() {
-    return { secrets: false, sessions: true, ...(this.account?.options || {}) };
+    return { secrets: false, sessions: true, answer: true, approve: true, ...(this.account?.options || {}) };
   }
 
   async _call(method, url, body, token = this.account?.token) {
@@ -121,10 +131,11 @@ export class SyncEngine {
     return Math.min(100000, this.kdf.iter);
   }
 
-  async _signIn({ server, username, password, create, deviceName, invite }) {
+  async _signIn({ server = HUB_URL, username, password, create, deviceName, invite }) {
+    server = String(server || '').trim() || HUB_URL;
     if (this.account) throw new Error('이미 로그인되어 있어요');
     if (deviceName && String(deviceName).trim()) this.deviceName = String(deviceName).trim().slice(0, 60);
-    if (!server || !username || !password) throw new Error('서버 주소, 아이디, 비밀번호를 모두 넣어 주세요');
+    if (!username || !password) throw new Error('아이디와 비밀번호를 모두 넣어 주세요');
     if (create) checkPassword(password);
     checkRelayUrl(server);
     this._server = String(server).replace(/\/+$/, '') + '/';
@@ -209,13 +220,24 @@ export class SyncEngine {
     return this.info();
   }
 
+  // Accounts from before the key picker have no list: all keys, as they chose then.
+  _secretKeys() {
+    return this.options.secrets ? this.options.secretKeys || SECRET_SETTING_KEYS : [];
+  }
+
   setOptions(patch) {
     if (!this.account) throw new Error('로그인이 필요해요');
     const before = this.options;
-    for (const k of ['secrets', 'sessions']) if (typeof patch[k] === 'boolean') this.account.options[k] = patch[k];
+    for (const k of ['secrets', 'sessions', 'answer', 'approve']) if (typeof patch[k] === 'boolean') this.account.options[k] = patch[k];
+    if (Array.isArray(patch.secretKeys)) this.account.options.secretKeys = SECRET_SETTING_KEYS.filter((k) => patch.secretKeys.includes(k));
     this._write('account.json', this.account);
-    if (!before.secrets && this.options.secrets) this._scanSettings();
+    const had = before.secrets ? before.secretKeys || SECRET_SETTING_KEYS : [];
+    if (this._secretKeys().some((k) => !had.includes(k))) {
+      this._scanSettings();
+      this.state.cursor = 0; // read again: keys other devices sent before this were skipped
+    }
     this._schedulePush();
+    if (before.answer !== this.options.answer || before.approve !== this.options.approve) this.onLive('options');
     return this.options;
   }
 
@@ -229,7 +251,23 @@ export class SyncEngine {
   info() {
     if (!this.account) return { signedIn: false };
     const { server, username, deviceId, deviceName } = this.account;
-    return { signedIn: true, server, username, deviceId, deviceName, options: this.options, pending: Object.keys(this.outbox).length, cursor: this.state.cursor, ...this.status };
+    return { signedIn: true, server, username, deviceId, deviceName, options: this.options, ownServer: server.replace(/\/$/, '') !== HUB_URL.replace(/\/$/, ''), pending: Object.keys(this.outbox).length, cursor: this.state.cursor, live: this.liveInfo(), ...this.status };
+  }
+
+  // Keys saved here, for "휴대폰에서도 쓸 키를 고르세요". Names only, never the values.
+  keyChoices() {
+    const s = this.store.getSettings();
+    const picked = this.options.secretKeys;
+    return SECRET_SETTING_KEYS.filter((k) => s[k]).map((key) => {
+      const paid = PAID_KEYS.includes(key);
+      return { key, paid, on: picked ? picked.includes(key) : this.options.secrets || !paid, sent: this._secretKeys().includes(key) };
+    });
+  }
+
+  // null = this server has no live link (own relay); the app then works as before.
+  liveInfo() {
+    if (!this.link) return null;
+    return { state: this.link.state, devices: this.link.devices.map(({ status, ...d }) => ({ ...d, ais: status?.ais || [], busy: status?.busy || [] })) };
   }
 
   // ---------- clock ----------
@@ -295,7 +333,7 @@ export class SyncEngine {
   }
 
   _syncedSettingKeys() {
-    return [...SHARED_SETTING_KEYS, ...(this.options.secrets ? SECRET_SETTING_KEYS : [])];
+    return [...SHARED_SETTING_KEYS, ...this._secretKeys()];
   }
   _scanSettings(keys) {
     const s = this.store.getSettings();
@@ -427,6 +465,11 @@ export class SyncEngine {
     }
   }
 
+  // Opaque name for a record: the same key always gives the same tag, and the server can't tell which.
+  _tag(k) {
+    return crypto.createHmac('sha256', this._mk).update('llmcc/tag/v1|' + k).digest('base64url');
+  }
+
   // ---------- network ----------
   async push() {
     const recs = Object.values(this.outbox);
@@ -435,6 +478,11 @@ export class SyncEngine {
     let cur = [];
     let size = 0;
     for (const r of recs) {
+      // A session snapshot travels alone and tagged, so the hub can drop the copy it replaces.
+      if (r.k.startsWith('session/')) {
+        batches.push([r]);
+        continue;
+      }
       const n = JSON.stringify(r).length;
       if (cur.length && size + n > BATCH_BYTES) {
         batches.push(cur);
@@ -446,7 +494,7 @@ export class SyncEngine {
     }
     if (cur.length) batches.push(cur);
     for (const b of batches) {
-      await this._call('POST', 'v1/ops', { keyEpoch: this.account.keyEpoch || 1, ops: [{ id: opId(), blob: encryptBatch(this._mk, this.account.accountId, b) }] });
+      await this._call('POST', 'v1/ops', { keyEpoch: this.account.keyEpoch || 1, ops: [{ id: opId(), ...(b[0].k.startsWith('session/') ? { r: this._tag(b[0].k) } : {}), blob: encryptBatch(this._mk, this.account.accountId, b) }] });
       for (const r of b) if (this.outbox[r.k]?.t === r.t) delete this.outbox[r.k];
       this._saveState();
     }
@@ -522,27 +570,82 @@ export class SyncEngine {
     this._pushTimer.unref?.();
   }
 
-  // Background: long-poll the relay so other devices' changes show up within a
-  // second or two; full sync (incl. session upload) every 30s.
+  // One pull at a time; something new during a pull means one more afterwards.
+  _pullSoon() {
+    if (this._pulling) {
+      this._pullAgain = true;
+      return;
+    }
+    this._pulling = (async () => {
+      do {
+        this._pullAgain = false;
+        await this.pull();
+      } while (this._pullAgain);
+      this.status.lastSyncAt = new Date().toISOString();
+      this.status.lastError = null;
+    })()
+      .catch((err) => (this.status.lastError = err.message))
+      .finally(() => (this._pulling = null));
+  }
+
+  // Does this server have a live link? Own relays (relay.js) don't: they are long-polled.
+  async _openLink(loop) {
+    if (!this.WS) return;
+    const h = await this._call('GET', 'v1/health', null, null);
+    if (!h.live || this._loop !== loop || !this.account) return;
+    this.link = new LiveLink({
+      account: this.account,
+      role: 'computer',
+      WebSocketImpl: this.WS,
+      onState: (st) => {
+        if (st === 'signed-out') this.status.lastError = '이 기기의 로그인이 끊겼어요. 다시 로그인해 주세요';
+        this.onLive('state', st);
+      },
+      onDevices: (d) => this.onLive('devices', d),
+      onOps: (last) => last > this.state.cursor && this._pullSoon(),
+      onMessage: (from, m) => this.onLive('message', from, m),
+      onGone: (to, id) => this.onLive('gone', to, id),
+    });
+    this.link.start();
+  }
+
+  // Background. With the hub: changes are announced over the live link, so nothing is
+  // polled while it is connected. With an own relay: long-poll, plus a full sync every 30s.
   start() {
     if (this._loop) return;
-    this._loop = true;
+    const loop = (this._loop = {});
+    const nap = (ms) => new Promise((r) => setTimeout(r, ms).unref?.());
     const poll = async () => {
-      while (this._loop && this.account) {
+      let checked = false;
+      while (this._loop === loop && this.account) {
         try {
-          await this.pull({ wait: 25 });
+          if (!checked) {
+            await this._openLink(loop);
+            checked = true;
+          }
+          if (!this.link) await this.pull({ wait: 25 });
+          else {
+            if (!this.link.connected) this._pullSoon();
+            await nap(10000);
+          }
         } catch {
-          await new Promise((r) => setTimeout(r, 10000).unref?.());
+          await nap(10000);
         }
       }
     };
     poll();
-    this._timer = setInterval(() => this.syncNow().catch(() => {}), 30000);
+    this._timer = setInterval(() => {
+      if (!this.link?.connected) return this.syncNow().catch(() => {});
+      this._scanSessions();
+      if (Object.keys(this.outbox).length) this.syncNow().catch(() => {});
+    }, 30000);
     this._timer.unref?.();
     this.syncNow().catch(() => {});
   }
   stop() {
-    this._loop = false;
+    this._loop = null;
+    this.link?.stop();
+    this.link = null;
     clearInterval(this._timer);
     clearTimeout(this._pushTimer);
   }

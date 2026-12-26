@@ -143,6 +143,8 @@ export const MAC_ONLY: Record<string, string> = {
   'claude-cli': 'Claude Code',
   'codex-cli': 'Codex',
   'gemini-cli': 'Gemini CLI',
+  'antigravity-cli': '안티그래비티',
+  'muse-cli': 'Muse Code',
   'copilot-cli': 'Copilot',
   ollama: 'Ollama',
   manual: '복사·붙여넣기',

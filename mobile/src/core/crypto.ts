@@ -3,7 +3,9 @@
 //   PBKDF2-SHA256 → HKDF-SHA256 → AES-256-GCM, gzip for large batches.
 // The crypto functions are passed in, so the same code runs with
 // react-native-quick-crypto on the phone and node:crypto in tests.
-import { Buffer } from 'buffer';
+// By file name, so tests also run the npm package the phone uses. Node's own Buffer knows
+// more encodings (base64url) and would hide what breaks on the phone.
+import { Buffer } from 'buffer/index.js';
 import { gzip, ungzip } from 'pako';
 
 type Bytes = Uint8Array;
@@ -33,8 +35,8 @@ export const KDF_DEFAULT: Kdf = { alg: 'pbkdf2-sha256', iter: 600000 };
 // Refuse a relay that asks for a cheap derivation (it could then brute-force the login key).
 export const KDF_MIN_ITER = 100000;
 
-export const b64 = (buf: Bytes) => Buffer.from(buf).toString('base64url');
-export const unb64 = (s: string) => new Uint8Array(Buffer.from(String(s), 'base64url'));
+export const b64 = (buf: Bytes) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+export const unb64 = (s: string) => new Uint8Array(Buffer.from(String(s).replace(/-/g, '+').replace(/_/g, '/'), 'base64'));
 const utf8 = (s: string) => new Uint8Array(Buffer.from(s, 'utf8'));
 const concat = (...parts: Bytes[]) => new Uint8Array(Buffer.concat(parts.map((p) => Buffer.from(p))));
 
@@ -82,7 +84,7 @@ export function makeSyncCrypto(C: CryptoLike) {
     },
 
     // blob = base64url( 0x01 | flags(1=gzip) | iv(12) | ciphertext | tag(16) ), AAD = account id
-    encryptBatch(masterKey: Bytes, accountId: string, records: unknown[]) {
+    encryptBatch(masterKey: Bytes, accountId: string, records: unknown) {
       const json = utf8(JSON.stringify(records));
       const gz = json.length > 512;
       const box = seal(masterKey, gz ? gzip(json) : json, accountId);

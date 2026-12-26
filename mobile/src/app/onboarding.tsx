@@ -8,7 +8,7 @@ import { colors, type, HEADER_TOP } from '../ui/theme';
 
 const OPTIONS = [
   { id: 'ai', title: '무료 AI로 시작', text: 'Gemini · Groq · OpenRouter 무료 키로 바로 써요', to: '/connect-ai?first=1' },
-  { id: 'sync', title: '동기화 계정으로 로그인', text: '맥에서 쓰던 대화방과 기록을 가져와요', to: '/sync-login?first=1' },
+  { id: 'sync', title: '동기화 계정으로 로그인', text: '컴퓨터에서 쓰던 대화방과 기록을 가져와요', to: '/sync-login?first=1' },
   { id: 'mac', title: '맥과 연결', text: '같은 Wi-Fi에서 세션 모음과 작업 모드까지', to: '/mac-pair?first=1' },
 ] as const;
 

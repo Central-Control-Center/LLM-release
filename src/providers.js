@@ -4,7 +4,8 @@
 // Raw fetch is used on purpose so the app has zero npm dependencies and
 // works with any OpenAI-compatible local server (LM Studio, vLLM, llama.cpp...).
 
-import { geminiCli, codexCli, claudeCli } from './cliProviders.js';
+import { geminiCli, codexCli, claudeCli, antigravityCli } from './cliProviders.js';
+import { museCli } from './museCode.js';
 
 const env = (settings, key) => settings[key] || process.env[key] || '';
 
@@ -113,7 +114,7 @@ const gemini = {
 };
 
 // Free-tier hosted APIs that speak the OpenAI chat-completions protocol.
-function openaiCompatible({ label, keyName, base, defaultModel, filter = () => true }) {
+function openaiCompatible({ label, keyName, base, defaultModel, filter = () => true, models = null, extra = {} }) {
   return {
     label,
     defaultModel,
@@ -122,10 +123,11 @@ function openaiCompatible({ label, keyName, base, defaultModel, filter = () => t
     headers: (s) => ({ authorization: `Bearer ${env(s, keyName)}` }),
     async chat({ model, system, messages, signal }, s) {
       const msgs = system ? [{ role: 'system', content: system }, ...toOpenAI(messages)] : toOpenAI(messages);
-      const data = await postJson(`${base}/chat/completions`, { model, messages: msgs }, this.headers(s), signal);
+      const data = await postJson(`${base}/chat/completions`, { model, messages: msgs, ...extra }, this.headers(s), signal);
       return data.choices?.[0]?.message?.content ?? '';
     },
     async listModels(s) {
+      if (models) return models;
       const data = await getJson(`${base}/models`, this.headers(s));
       return data.data.map((m) => m.id).filter(filter).sort();
     },
@@ -159,6 +161,25 @@ const huggingface = openaiCompatible({
   defaultModel: '', // first model the router lists
 });
 huggingface.free = false;
+
+// LG K-EXAONE: free key from LG AI Research (keys expire after 30 days), strong in
+// Korean. No /models list; thinking defaults to the maximum, so ask for "low".
+const exaone = openaiCompatible({
+  label: '엑사원 (LG, 무료 키)',
+  keyName: 'EXAONE_API_KEY',
+  base: 'https://api.exaone.ai/v1',
+  defaultModel: 'k-exaone_v2.5',
+  models: ['k-exaone_v2.5'],
+  extra: { reasoning_effort: 'low', max_tokens: 16000 },
+});
+
+// NVIDIA NIM (build.nvidia.com): free developer key, 40 requests a minute.
+const nvidia = openaiCompatible({
+  label: 'NVIDIA NIM (무료 키)',
+  keyName: 'NVIDIA_API_KEY',
+  base: 'https://integrate.api.nvidia.com/v1',
+  defaultModel: 'meta/llama-3.3-70b-instruct',
+});
 
 const ollama = {
   label: 'Ollama (내 컴퓨터, 무료)',
@@ -224,10 +245,14 @@ export const providers = {
   'gemini-cli': geminiCli,
   'codex-cli': codexCli,
   'claude-cli': claudeCli,
+  'antigravity-cli': antigravityCli,
+  'muse-cli': museCli,
   ollama,
   gemini,
   openrouter,
   groq,
+  exaone,
+  nvidia,
   huggingface,
   anthropic,
   openai,

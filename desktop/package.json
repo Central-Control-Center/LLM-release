@@ -1,7 +1,7 @@
 {
   "name": "llm-control-center-desktop",
   "productName": "LLM Control Center",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "macOS app for LLM Control Center: runs the local server and shows it in a window.",
   "type": "module",
   "private": true,

@@ -32,15 +32,19 @@ const PATHS = {
     'M4.66665 7.33334H11.3333C12.0697 7.33334 12.6666 7.9303 12.6666 8.66668V12.6667C12.6666 13.4031 12.0697 14 11.3333 14H4.66665C3.93027 14 3.33331 13.4031 3.33331 12.6667V8.66668C3.33331 7.9303 3.93027 7.33334 4.66665 7.33334Z',
     'M5.33331 7.33333V4.66667C5.33331 3.95942 5.61426 3.28115 6.11436 2.78105C6.61446 2.28095 7.29274 2 7.99998 2C8.70722 2 9.3855 2.28095 9.8856 2.78105C10.3857 3.28115 10.6666 3.95942 10.6666 4.66667V7.33333',
   ],
+  // Lucide bell / bell-off (24×24, see VIEW), same files as public/icons on the Mac.
+  bell: ['M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9', 'M10.3 21a1.94 1.94 0 0 0 3.4 0'],
+  'bell-off': ['M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5', 'M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7', 'M10.3 21a1.94 1.94 0 0 0 3.4 0', 'm2 2 20 20'],
 } as const;
+const VIEW: Partial<Record<keyof typeof PATHS, number>> = { bell: 24, 'bell-off': 24 };
 
 export type IconName = keyof typeof PATHS;
 
 export function Icon({ name, size = 20, color = colors.text, rotate }: { name: IconName; size?: number; color?: string; rotate?: number }) {
   return (
-    <Svg width={size} height={size} viewBox="0 0 16 16" fill="none" style={rotate ? { transform: [{ rotate: `${rotate}deg` }] } : undefined}>
+    <Svg width={size} height={size} viewBox={`0 0 ${VIEW[name] || 16} ${VIEW[name] || 16}`} fill="none" style={rotate ? { transform: [{ rotate: `${rotate}deg` }] } : undefined}>
       {PATHS[name].map((d, i) => (
-        <Path key={i} d={d} stroke={color} strokeWidth={size <= 16 ? 1.6 : 1.4} strokeLinecap="round" strokeLinejoin="round" />
+        <Path key={i} d={d} stroke={color} strokeWidth={(size <= 16 ? 1.6 : 1.4) * ((VIEW[name] || 16) / 16)} strokeLinecap="round" strokeLinejoin="round" />
       ))}
     </Svg>
   );

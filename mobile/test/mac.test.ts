@@ -35,3 +35,40 @@ test('pairs with the Mac app pairing endpoint and calls /api with the token', as
   }
   await assert.rejects(pair(addr, '123456'), /맥에 닿지 않아요/);
 });
+
+test('phone starts the Mac Claude login and sends the one-time code', async () => {
+  const seen: any[] = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      seen.push([req.method, req.url, body ? JSON.parse(body) : null]);
+      const send = (code: number, d: unknown) => res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(d));
+      if (req.url === '/api/accounts/claude-cli') return send(200, { status: 'needs-login', plan: '', model: 'sonnet', expired: true });
+      if (req.url === '/api/accounts/claude-cli/login/code') return body.includes('bad') ? send(400, { error: '코드가 맞지 않아요' }) : send(200, { step: 'check', codeSent: true });
+      if (req.url === '/api/accounts/claude-cli/login') return send(200, { step: 'browser', url: 'https://claude.ai/oauth/authorize?x=1', takesCode: true, from: 'phone' });
+      send(404, {});
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const mac = new MacClient({ base: `http://127.0.0.1:${(server.address() as any).port}`, token: 't', name: 'Mac' });
+  try {
+    assert.equal((await mac.claudeAccount())!.expired, true);
+    assert.equal((await mac.startClaudeLogin()).url.startsWith('https://claude.ai/'), true);
+    assert.equal((await mac.sendClaudeCode('abc#def')).step, 'check');
+    await assert.rejects(mac.sendClaudeCode('bad'), /맞지 않아요/);
+    await mac.cancelClaudeLogin();
+    assert.deepEqual(seen[1], ['POST', '/api/accounts/claude-cli/login', { from: 'phone' }]);
+    assert.deepEqual(seen[2][2], { code: 'abc#def' });
+    assert.equal(seen.at(-1)[0], 'DELETE');
+  } finally {
+    server.close();
+  }
+  const old = http.createServer((_q, s) => s.writeHead(404, { 'content-type': 'application/json' }).end('{}'));
+  await new Promise<void>((r) => old.listen(0, '127.0.0.1', r));
+  try {
+    assert.equal(await new MacClient({ base: `http://127.0.0.1:${(old.address() as any).port}`, token: 't', name: 'M' }).claudeAccount(), null, 'older Mac app');
+  } finally {
+    old.close();
+  }
+});

@@ -112,3 +112,45 @@ test('phone and Mac sync rooms, messages, deletes and opted-in keys both ways', 
     relay.server.close();
   }
 });
+
+test('a sign-in the server ended, or one left over from a reinstall, does not block signing in', async () => {
+  const relay = createRelay({ dir: tmp(), minIter: 1000 });
+  const server = await listen(relay.server);
+  const who = { server, username: 'carol', password: 'correct horse battery' };
+  const a = await phone('A');
+  const b = await phone('B');
+  try {
+    await a.sync.signUp(who);
+    await a.sync.setOptions({ secrets: true, secretKeys: ['GEMINI_API_KEY'] });
+    await assert.rejects(() => a.sync.logIn(who), /이미 로그인/);
+    await b.sync.logIn(who);
+    const mine = makeRoom({ title: '내 방', participants: [{ name: 'Groq', provider: 'groq' }] });
+    await a.store.saveRoom(mine);
+    const lost = (await b.sync.devices()).find((d) => !d.current)!;
+    await (b.sync as any).call('DELETE', `v1/devices/${lost.id}`);
+    await assert.rejects(() => a.sync.syncNow(), { status: 401 });
+    assert.equal((a.sync.info() as any).expired, true);
+    await assert.rejects(() => a.sync.logIn({ ...who, password: 'not the password' }), { status: 401 });
+    assert.equal(a.sync.signedIn, true); // a wrong password changes nothing
+    await a.sync.logIn(who);
+    assert.equal((a.sync.info() as any).expired, false);
+    assert.deepEqual(a.sync.options.secretKeys, ['GEMINI_API_KEY']);
+    await b.sync.syncNow();
+    assert.ok(b.store.getRoom(mine.id));
+
+    // The app is deleted and installed again: the keychain stays, the app's data is gone.
+    const again = new SyncClient({ store: new AppStore(new MemoryKV(), a.secrets), kv: new MemoryKV(), secrets: a.secrets, crypto: makeSyncCrypto(crypto as any), randomBytes: (n) => new Uint8Array(crypto.randomBytes(n)), kdf: KDF });
+    await again.load();
+    assert.equal(again.signedIn, false);
+    await again.logIn(who);
+    // A normal restart keeps the sign-in.
+    const restarted = new SyncClient({ store: a.store, kv: a.kv, secrets: a.secrets, crypto: makeSyncCrypto(crypto as any), randomBytes: (n) => new Uint8Array(crypto.randomBytes(n)), kdf: KDF });
+    await restarted.load();
+    assert.equal(restarted.signedIn, true);
+  } finally {
+    a.sync.stop();
+    b.sync.stop();
+    relay.server.close();
+    relay.server.closeAllConnections?.();
+  }
+});

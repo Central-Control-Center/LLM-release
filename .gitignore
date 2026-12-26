@@ -8,3 +8,4 @@ dist/
 desktop/dist/
 *.keystore
 *.jks
+.wrangler/
