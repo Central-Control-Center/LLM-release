@@ -109,6 +109,56 @@ export function lineDelta(before, after) {
   return { added, removed };
 }
 
+// The changed lines with a little around them, in order: [{ k: '+' | '-' | ' ' | '…', s }].
+export function diffLines(before, after, { around = 2 } = {}) {
+  const split = (s) => (s == null || s === '' ? [] : String(s).replace(/\r?\n$/, '').split('\n'));
+  const a = split(before);
+  const b = split(after);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const x = a.slice(head, a.length - tail);
+  const y = b.slice(head, b.length - tail);
+  const mid = [];
+  if (x.length * y.length > 4e6) {
+    // Too big to line up: all of the old part, then all of the new one.
+    for (const s of x) mid.push({ k: '-', s });
+    for (const s of y) mid.push({ k: '+', s });
+  } else {
+    // Longest common subsequence, from the end.
+    const w = y.length + 1;
+    const len = new Uint32Array((x.length + 1) * w);
+    for (let i = x.length - 1; i >= 0; i--) {
+      for (let j = y.length - 1; j >= 0; j--) len[i * w + j] = x[i] === y[j] ? len[(i + 1) * w + j + 1] + 1 : Math.max(len[(i + 1) * w + j], len[i * w + j + 1]);
+    }
+    let i = 0;
+    let j = 0;
+    while (i < x.length || j < y.length) {
+      if (i < x.length && j < y.length && x[i] === y[j]) {
+        mid.push({ k: ' ', s: x[i++] });
+        j++;
+      } else if (i < x.length && (j === y.length || len[(i + 1) * w + j] >= len[i * w + j + 1])) mid.push({ k: '-', s: x[i++] });
+      else mid.push({ k: '+', s: y[j++] });
+    }
+  }
+  const all = [...a.slice(0, head).map((s) => ({ k: ' ', s })), ...mid, ...a.slice(a.length - tail).map((s) => ({ k: ' ', s }))];
+  const keep = new Uint8Array(all.length);
+  all.forEach((l, n) => {
+    if (l.k !== ' ') for (let i = Math.max(0, n - around); i <= Math.min(all.length - 1, n + around); i++) keep[i] = 1;
+  });
+  const out = [];
+  let gap = false;
+  all.forEach((l, n) => {
+    if (keep[n]) {
+      if (gap && out.length) out.push({ k: '…', s: '' });
+      gap = false;
+      out.push(l);
+    } else gap = true;
+  });
+  return out;
+}
+
 const readOrNull = (file) => {
   try {
     return fs.readFileSync(file, 'utf8');
@@ -234,12 +284,14 @@ export class EditStore {
   }
 
   // decision: approve | reject | revert. allowed: the current allowed-folder entry (or null).
-  decide(id, decision, allowed) {
+  // by: { id, name } of the phone that answered, or null for this computer.
+  decide(id, decision, allowed, by = null) {
     const e = this.get(id);
     if (!e) throw Object.assign(new Error('허락 요청을 찾지 못했어요'), { status: 404 });
     if (decision === 'reject') {
       if (e.state !== 'pending') throw new Error('이미 처리한 요청이에요');
       e.state = 'rejected';
+      e.by = by;
       return this._save(e);
     }
     if (decision === 'approve') {
@@ -258,6 +310,7 @@ export class EditStore {
         fs.writeFileSync(full, f.after);
       }
       e.state = 'applied';
+      e.by = by;
       e.appliedAt = new Date().toISOString();
       return this._save(e);
     }
@@ -271,11 +324,23 @@ export class EditStore {
         else fs.writeFileSync(full, f.before);
       }
       e.state = 'reverted';
+      e.by = by;
       e.revertedAt = new Date().toISOString();
       return this._save(e);
     }
     throw new Error('decision은 approve, reject, revert 중 하나예요');
   }
+}
+
+// What a request changes, small enough to show and to send: at most `max` lines in all.
+export function editDiff(e, max = 400) {
+  let left = max;
+  return e.files.map((f) => {
+    const all = diffLines(f.before, f.after);
+    const lines = all.slice(0, left).map((l) => ({ ...l, s: l.s.slice(0, 400) }));
+    left -= lines.length;
+    return { path: f.path, created: f.before == null, added: f.added, removed: f.removed, lines, more: all.length - lines.length };
+  });
 }
 
 // Summary without file contents (for lists, the inbox and the phone).

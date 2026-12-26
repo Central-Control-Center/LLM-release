@@ -5,7 +5,11 @@
 import type { AppStore, Secrets, SettingKey } from './store.ts';
 import { SECRET_KEYS, SHARED_KEYS } from './store.ts';
 import type { KV, Room } from './types.ts';
+import { LiveLink, liveAad, type LinkState, type LiveDevice } from './live.ts';
 import { KDF_DEFAULT, KDF_MIN_ITER, b64, unb64, type Kdf, type SyncCrypto } from './crypto.ts';
+
+// The hub every device meets at (relay-worker/, docs/hub-protocol.md). Built in, so nobody types an address.
+export const HUB_URL = 'https://relay.llm-control-center.project-hh.com';
 
 const ROOM_SKIP_FIELDS = new Set(['id', 'messages', 'updatedAt']);
 const FIELD_RE = /^[A-Za-z][A-Za-z0-9_]{0,40}$/;
@@ -23,9 +27,10 @@ type Account = {
   token: string;
   keyEpoch: number;
   masterKey: string;
-  options: { secrets?: boolean };
+  options: { secrets?: boolean; secretKeys?: string[] };
+  expired?: boolean; // the server ended this sign-in; the person can sign in again on top
 };
-type State = { cursor: number; clocks: Record<string, string>; shadow: Record<string, string> };
+type State = { cursor: number; clocks: Record<string, string>; shadow: Record<string, string>; offered?: string[] };
 export type SyncStatus = { lastSyncAt: string | null; lastError: string | null; syncing: boolean };
 
 // Same rule as the Mac app: plain http only on this device, a home LAN or Tailscale.
@@ -82,7 +87,9 @@ type Opts = {
   deviceName?: string;
   kdf?: Kdf;
   now?: () => number;
+  WebSocketImpl?: any;
 };
+type LiveFn = (type: 'state' | 'devices' | 'message' | 'gone', a?: any, b?: any) => void;
 
 export class SyncClient {
   account: Account | null = null;
@@ -92,7 +99,13 @@ export class SyncClient {
   private hlc = { ms: 0, c: 0 };
   private mk: Uint8Array | null = null;
   private o: Opts;
-  private loop = false;
+  private loop: object | null = null;
+  private link: LiveLink | null = null;
+  private liveListeners = new Set<LiveFn>();
+  private known: LiveDevice[] = []; // kept while the link is away, so the last state stays readable
+  private pulling: Promise<void> | null = null;
+  private pullAgain = false;
+  private ownRelay = false; // the server has no live link
   private running: Promise<void> | null = null;
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private statusListeners = new Set<(s: SyncStatus) => void>();
@@ -104,6 +117,12 @@ export class SyncClient {
   async load() {
     const raw = await this.o.secrets.get('sync.account');
     this.account = raw ? JSON.parse(raw) : null;
+    // iOS keeps the keychain when the app is deleted. An account without the app's own data is
+    // left over from before a reinstall, and would block signing in.
+    if (this.account && (await this.o.kv.get('sync.state')) == null) {
+      this.account = null;
+      await this.saveAccount();
+    }
     this.mk = this.account ? unb64(this.account.masterKey) : null;
     this.state = JSON.parse((await this.o.kv.get('sync.state')) || 'null') || { cursor: 0, clocks: {}, shadow: {} };
     this.outbox = JSON.parse((await this.o.kv.get('sync.outbox')) || '{}');
@@ -120,9 +139,9 @@ export class SyncClient {
     return { secrets: false, ...(this.account?.options || {}) };
   }
   info() {
-    if (!this.account) return { signedIn: false as const, ...this.status };
+    if (!this.account) return { signedIn: false as const, deviceId: undefined, ...this.status };
     const { server, username, deviceId, deviceName } = this.account;
-    return { signedIn: true as const, server, username, deviceId, deviceName, options: this.options, pending: Object.keys(this.outbox).length, ...this.status };
+    return { signedIn: true as const, expired: !!this.account.expired, server, username, deviceId, deviceName, options: this.options, ownServer: server.replace(/\/+$/, '') !== HUB_URL, pending: Object.keys(this.outbox).length, ...this.status };
   }
   onStatus(fn: (s: SyncStatus) => void) {
     this.statusListeners.add(fn);
@@ -131,6 +150,18 @@ export class SyncClient {
   private setStatus(p: Partial<SyncStatus>) {
     Object.assign(this.status, p);
     for (const fn of this.statusListeners) fn({ ...this.status });
+  }
+
+  // The server no longer accepts this sign-in (removed from another device, or a new password).
+  private async expire(lastError: string) {
+    this.setStatus({ lastError });
+    if (!this.account || this.account.expired) return;
+    this.account.expired = true;
+    this.stop();
+    this.known = []; // what the computers were doing is no longer known
+    await this.saveAccount();
+    this.live('devices', []);
+    this.setStatus({});
   }
 
   private async saveState() {
@@ -153,16 +184,17 @@ export class SyncClient {
   }
 
   // ---------- account ----------
-  async logIn({ server, username, password, deviceName }: { server: string; username: string; password: string; deviceName?: string }) {
+  async logIn({ server, username, password, deviceName }: { server?: string; username: string; password: string; deviceName?: string }) {
     return this.signIn({ server, username, password, deviceName, create: false });
   }
-  async signUp(o: { server: string; username: string; password: string; deviceName?: string; invite?: string }) {
+  async signUp(o: { server?: string; username: string; password: string; deviceName?: string; invite?: string }) {
     return this.signIn({ ...o, create: true });
   }
 
-  private async signIn({ server, username, password, deviceName, create, invite }: { server: string; username: string; password: string; deviceName?: string; create: boolean; invite?: string }) {
-    if (this.account) throw new Error('이미 로그인되어 있어요');
-    if (!server || !username || !password) throw new Error('서버 주소, 아이디, 비밀번호를 모두 넣어 주세요');
+  private async signIn({ server: address, username, password, deviceName, create, invite }: { server?: string; username: string; password: string; deviceName?: string; create: boolean; invite?: string }) {
+    if (this.account && !this.account.expired) throw new Error('이미 로그인되어 있어요');
+    const server = String(address || '').trim() || HUB_URL;
+    if (!username || !password) throw new Error('아이디와 비밀번호를 모두 넣어 주세요');
     if (create) checkPassword(password);
     checkRelayUrl(server);
     const base = String(server).trim().replace(/\/+$/, '') + '/';
@@ -182,6 +214,10 @@ export class SyncClient {
       session = await this.call('POST', 'v1/sessions', { username: username.trim().toLowerCase(), authKey, deviceName: name }, null, base);
       mk = C.unwrapKey(kek, session.wrappedKey);
     }
+    // Signing in again after the server ended the old sign-in: same person, same choices.
+    const old = this.account;
+    const again = old?.server === base && old.accountId === session.accountId;
+    if (old) await this.logOut();
     this.account = {
       server: base,
       username: String(username).trim().toLowerCase(),
@@ -191,7 +227,7 @@ export class SyncClient {
       token: session.token,
       keyEpoch: session.keyEpoch || 1,
       masterKey: b64(mk),
-      options: {},
+      options: again ? old!.options : {},
     };
     this.mk = mk;
     await this.saveAccount();
@@ -208,6 +244,7 @@ export class SyncClient {
     if (this.account) await this.call('DELETE', 'v1/sessions/current').catch(() => {});
     this.account = null;
     this.mk = null;
+    this.known = [];
     await this.saveAccount();
     this.state = { cursor: 0, clocks: {}, shadow: {} };
     this.outbox = {};
@@ -215,12 +252,24 @@ export class SyncClient {
     await this.o.store.clearSessions(); // other devices' session copies go; own rooms stay (local-first)
   }
 
-  async setOptions(p: { secrets?: boolean }) {
+  // Keys that the computer sent and this phone has not taken yet (M17-1).
+  offeredKeys() {
+    return (this.state.offered || []).filter((k) => !this.secretKeys().includes(k));
+  }
+  private secretKeys(): string[] {
+    return this.options.secrets ? this.options.secretKeys || [...SECRET_KEYS] : [];
+  }
+
+  async setOptions(p: { secrets?: boolean; secretKeys?: string[] }) {
     if (!this.account) throw new Error('로그인이 필요해요');
-    const before = this.options.secrets;
+    const before = this.secretKeys();
     if (typeof p.secrets === 'boolean') this.account.options.secrets = p.secrets;
+    if (p.secretKeys) this.account.options.secretKeys = SECRET_KEYS.filter((k) => p.secretKeys!.includes(k));
     await this.saveAccount();
-    if (!before && this.options.secrets) {
+    if (this.secretKeys().some((k) => !before.includes(k))) {
+      // Read again from the start: keys sent before this were skipped. Known records stay as they are.
+      this.state.cursor = 0;
+      await this.pull().catch(() => {});
       this.scanSettings();
       await this.saveState();
     }
@@ -300,7 +349,7 @@ export class SyncClient {
   }
 
   private syncedSettingKeys(): string[] {
-    return [...SHARED_KEYS, ...(this.options.secrets ? SECRET_KEYS : [])];
+    return [...SHARED_KEYS, ...this.secretKeys()];
   }
   private scanSettings(keys?: string[]) {
     const s = this.o.store.getSettings() as Record<string, string | undefined>;
@@ -370,6 +419,11 @@ export class SyncClient {
           touched.add(id);
         }
       } else if (parts[0] === 'setting') {
+        if ((SECRET_KEYS as readonly string[]).includes(parts[1]) && !this.secretKeys().includes(parts[1])) {
+          const rest = (this.state.offered || []).filter((k) => k !== parts[1]);
+          this.state.offered = r.del || !r.v ? rest : [...rest, parts[1]];
+          continue;
+        }
         if (!this.syncedSettingKeys().includes(parts[1]) || (!r.del && r.v != null && typeof r.v !== 'string')) continue;
         settings[parts[1]] = r.del ? null : (r.v as string | null);
         settingsChanged = true;
@@ -466,7 +520,8 @@ export class SyncClient {
       } catch (err: any) {
         let msg = err.message;
         if (err.status === 401 && !/비밀번호를 바꿨어요/.test(msg)) msg = '이 휴대폰의 로그인이 끊겼어요. 다시 로그인해 주세요';
-        this.setStatus({ lastError: msg });
+        if (err.status === 401) await this.expire(msg);
+        else this.setStatus({ lastError: msg });
         throw err;
       } finally {
         this.setStatus({ syncing: false });
@@ -482,15 +537,114 @@ export class SyncClient {
     this.pushTimer = setTimeout(() => this.syncNow().catch(() => {}), 800);
   }
 
-  // While the app is open: long-poll so other devices' changes appear within a second or two.
+  // ---------- live link (central hub) ----------
+  devicesNow() {
+    return this.known;
+  }
+  linkState(): LinkState {
+    return this.link?.state || 'off';
+  }
+  sendTo(device: string, msg: unknown, id: string) {
+    return !!this.link?.send(device, msg, id);
+  }
+  // Notifications: the hub keeps this phone's Apple / Google address and wakes it (docs/hub-protocol.md).
+  // → false when the hub can't send to this kind of phone (yet).
+  async setPush(p: { platform: 'ios' | 'android'; token: string; kinds: string[]; quiet: { from: string; to: string; tz: string } | null } | null) {
+    if (!this.account || this.account.expired) return false;
+    try {
+      const r = await this.call(p ? 'POST' : 'DELETE', 'v1/push', p || undefined);
+      return !!r.ready;
+    } catch (err: any) {
+      if (err.status === 404) return false; // an own relay, or a hub from before this
+      throw err;
+    }
+  }
+  // Where a tapped notification leads. A computer of this account sealed it; null = nothing usable.
+  openRef(from: unknown, ref: unknown): { edit?: string; room?: string; session?: string } | null {
+    if (!this.account || !this.mk || typeof from !== 'string' || typeof ref !== 'string') return null;
+    try {
+      const r: any = this.o.crypto.decryptBatch(this.mk, liveAad(this.account.accountId, from, '*'), ref);
+      return r && typeof r === 'object' ? r : null;
+    } catch {
+      return null;
+    }
+  }
+  onLive(fn: LiveFn) {
+    this.liveListeners.add(fn);
+    return () => {
+      this.liveListeners.delete(fn);
+    };
+  }
+  private live: LiveFn = (type, a, b) => {
+    for (const fn of [...this.liveListeners]) fn(type, a, b);
+  };
+
+  // The app was just opened: give the link a moment, so a computer that is on isn't taken for off.
+  async whenLive(ms = 5000) {
+    const end = Date.now() + ms;
+    while (this.loop && !this.ownRelay && !(this.linkState() === 'connected' && this.known.length) && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+  }
+
+  private pullSoon() {
+    if (this.pulling) {
+      this.pullAgain = true;
+      return;
+    }
+    this.pulling = (async () => {
+      do {
+        this.pullAgain = false;
+        await this.pull();
+      } while (this.pullAgain);
+      this.setStatus({ lastSyncAt: new Date(this.o.now!()).toISOString(), lastError: null });
+    })()
+      .catch((err) => this.setStatus({ lastError: err.message }))
+      .finally(() => (this.pulling = null));
+  }
+
+  // Own relays (src/sync/relay.js) have no live link; they are long-polled as before.
+  private async openLink(loop: object) {
+    const h = await this.call('GET', 'v1/health', undefined, null);
+    this.ownRelay = !h.live;
+    if (!h.live || this.loop !== loop || !this.account || !this.mk) return;
+    this.link = new LiveLink({
+      account: this.account,
+      masterKey: this.mk,
+      crypto: this.o.crypto,
+      WebSocketImpl: this.o.WebSocketImpl,
+      onState: (st) => {
+        if (st === 'signed-out') this.expire('이 휴대폰의 로그인이 끊겼어요. 다시 로그인해 주세요').catch(() => {});
+        this.live('state', st);
+      },
+      onDevices: (d) => {
+        this.known = d;
+        this.live('devices', d);
+      },
+      onOps: (last) => last > this.state.cursor && this.pullSoon(),
+      onMessage: (from, m) => this.live('message', from, m),
+      onGone: (to, id) => this.live('gone', to, id),
+    });
+    this.link.start();
+  }
+
+  // While the app is open: other devices' changes appear within a second or two. The hub
+  // announces them over the live link; an own relay is long-polled.
   start() {
-    if (this.loop || !this.account) return;
-    this.loop = true;
+    if (this.loop || !this.account || this.account.expired) return;
+    const loop = (this.loop = {});
     (async () => {
       this.syncNow().catch(() => {});
-      while (this.loop && this.account) {
+      let checked = false;
+      while (this.loop === loop && this.account) {
         try {
-          await this.pull({ wait: 25 });
+          if (!checked) {
+            await this.openLink(loop);
+            checked = true;
+          }
+          if (!this.link) await this.pull({ wait: 25 });
+          else {
+            if (!this.link.connected) this.pullSoon();
+            await new Promise((r) => setTimeout(r, 10000));
+          }
         } catch {
           await new Promise((r) => setTimeout(r, 10000));
         }
@@ -498,7 +652,10 @@ export class SyncClient {
     })();
   }
   stop() {
-    this.loop = false;
+    this.loop = null;
+    const link = this.link;
+    link?.stop();
+    this.link = null;
     if (this.pushTimer) clearTimeout(this.pushTimer);
   }
 }

@@ -64,11 +64,12 @@ test('resume commands per tool, with the project folder quoted', () => {
   assert.equal(shq("it's"), `'it'\\''s'`);
 });
 
-test('notifier: kinds can be turned off, quiet hours hold and summarize, ntfy gets the title only', async () => {
+test('notifier: kinds can be turned off, quiet hours hold and summarize', async () => {
   const store = new Store(tmp());
-  const sent = [];
   let now = new Date('2026-12-15T14:00:00');
-  const n = new Notifier({ store, now: () => now, fetchImpl: async (url, opts) => sent.push({ url, body: JSON.parse(opts.body) }) });
+  store.saveSettings({ NOTIFY: { ntfy: true, ntfyTopic: 'llmcc-old-setting', rounds: false } }); // from an older version
+  const n = new Notifier({ store, now: () => now });
+  assert.equal('ntfyTopic' in n.prefs(), false);
   const got = [];
   n.on('notify', (x) => got.push(x));
   assert.ok(n.notify({ kind: 'waiting', title: 'Claude가 내 답을 기다려요', body: '비밀 내용' }));
@@ -76,15 +77,8 @@ test('notifier: kinds can be turned off, quiet hours hold and summarize, ntfy ge
   assert.ok(n.notify({ kind: 'done', title: 'd', key: 'k' }));
   assert.equal(n.notify({ kind: 'done', title: 'd', key: 'k' }), null); // deduped
   assert.equal(got.length, 2);
-  assert.equal(sent.length, 0); // ntfy off by default
 
-  const prefs = n.setPrefs({ ntfy: true, quiet: true, quietStart: '23:00', quietEnd: '08:00' });
-  assert.match(prefs.ntfyTopic, /^llmcc-[0-9a-f]{18}$/);
-  n.notify({ kind: 'waiting', title: 'Muse가 내 답을 기다려요', body: '숙소비 28만 원' });
-  assert.deepEqual(sent[0].body.title, 'Muse가 내 답을 기다려요');
-  assert.doesNotMatch(JSON.stringify(sent[0].body), /숙소비/);
-  assert.equal(sent[0].url, 'https://ntfy.sh');
-
+  n.setPrefs({ quiet: true, quietStart: '23:00', quietEnd: '08:00' });
   now = new Date('2026-12-15T23:30:00');
   assert.ok(inQuietHours(n.prefs(), now));
   assert.equal(n.notify({ kind: 'waiting', title: 'q' }).held, true);
@@ -92,8 +86,7 @@ test('notifier: kinds can be turned off, quiet hours hold and summarize, ntfy ge
   now = new Date('2026-12-16T08:05:00');
   assert.match(n.tick().title, /알림 1개/);
   assert.equal(n.list('2026-12-16T08:00:00').length, 1);
-  assert.throws(() => validatePrefs({ ntfyServer: 'http://x.example' }));
-  assert.throws(() => validatePrefs({ ntfyTopic: 'short' }));
+  assert.throws(() => validatePrefs({ quietStart: '25:00' }));
 });
 
 test('work mode: only real project folders, no escaping the folder', () => {
@@ -155,7 +148,7 @@ test('HTTP: lead hands out work → task board; an AI proposes an edit → appro
     opener: async (cmd) => (opened.push(cmd), { opened: true }),
     chatFn: async (_p, req) => {
       if (/JSON 한 개로만/.test(req.system)) return '{"plan":"나눠요","assign":[{"name":"Claude","task":"버그 고치기"},{"name":"Gemini","task":"검토"}]}';
-      if (/이름은 "Claude"/.test(req.system) && /지금 할 일: 팀장이 맡긴 일/.test(req.system)) {
+      if (/이름은 "Claude"/.test(req.system) && /지금 할 일: 진행 담당이 맡긴 일/.test(req.system)) {
         assert.match(req.system, /실제 작업 모드/);
         assert.match(req.system, /login\.js/);
         return '고칠게요.\n<<<EDIT path="login.js">>>\nsubmit();\n<<<END>>>';
@@ -222,7 +215,11 @@ test('HTTP: lead hands out work → task board; an AI proposes an edit → appro
 });
 
 test('HTTP: open a session in its own tool', async () => {
-  const home = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures', 'home');
+  // A copy with old file times: right after a clone the fixtures look like sessions still being written.
+  const home = tmp();
+  fs.cpSync(new URL('./fixtures/home', import.meta.url), home, { recursive: true });
+  const old = new Date(Date.now() - 86_400_000);
+  for (const f of fs.readdirSync(home, { recursive: true })) fs.utimesSync(path.join(home, f), old, old);
   const opened = [];
   const { server } = createApp({ dataDir: tmp(), home, livePoll: false, available: async () => [], opener: async (cmd) => (opened.push(cmd), { opened: true }) });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));

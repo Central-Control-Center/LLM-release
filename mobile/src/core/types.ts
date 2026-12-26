@@ -35,6 +35,11 @@ export type Participant = {
   share: 'all' | 'recent' | 'minimal';
   shareImages: boolean;
   role: 'worker' | 'reviewer';
+  // Nickname / LLM name, 진행 방식 and bell (Figma v0.3.0 M08-1, same as the Mac).
+  llm?: string;
+  autonomy?: 'auto' | 'ask';
+  muted?: boolean;
+  lastSeenAt?: string;
 };
 
 export type RoomMode = 'lead' | 'compare' | 'debate' | string;
@@ -43,9 +48,19 @@ export type Room = {
   id: string;
   title: string;
   topic: string;
+  rules?: string;
+  leadRules?: string;
+  // 내 기본 지침 in this room (Figma v0.3.0 27): all, all but instructionsSkip, or none.
+  instructionsMode?: 'follow' | 'some' | 'off';
+  instructionsSkip?: string[];
+  aiInstructions?: boolean; // false = AI별 기본 지침 off in this room
   mode: RoomMode;
   autoParticipants?: boolean;
   leadId?: string | null;
+  coLeadId?: string | null;
+  handoff?: boolean; // an AI may pass work it can't do to another AI in the room
+  askFor?: string[]; // "나에게 물어볼 일" keys (core/rooms.ts ASK_FOR)
+  skills?: Record<string, boolean>; // per-room skill switches over the library
   respondWhen?: string;
   followUpRounds?: number;
   numberCheck?: boolean;

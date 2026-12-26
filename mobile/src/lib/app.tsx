@@ -7,22 +7,40 @@ import * as QuickCrypto from 'react-native-quick-crypto';
 import { AppStore } from '../core/store';
 import { SyncClient } from '../core/sync';
 import { RoomRunner, type RunEvent } from '../core/rooms';
+import * as Notifications from 'expo-notifications';
+import { Answerer, shortPc, type Via } from '../core/answer';
+import { SkillStore } from '../core/skills';
 import { makeSyncCrypto, type CryptoLike } from '../core/crypto';
-import { MacClient, pair as pairMac, type Inbox, type MacLink, type MacSession } from '../core/mac';
+import { RemoteInbox, type Decided, type Decision, type Pc, type RemoteApproval } from '../core/remote';
+import { Push } from './push';
+import { MacClient, pair as pairMac, type FileDiff, type Inbox, type WaitingItem, type MacLink, type MacSession } from '../core/mac';
 import { FileKV, secureSecrets } from './platform';
 
 export type MacStatus = { state: 'none' | 'connected' | 'offline'; name?: string; checkedAt?: number; error?: string };
+
+export type Typing = { name: string; where?: string; text?: string; via?: Via };
+
+// 내 차례 from every computer: the paired Mac (same Wi-Fi) and, over the hub, all of the account's.
+export type InboxApproval = Omit<RemoteApproval, 'pc'> & { pc: Pc; direct?: boolean };
+export type AllInbox = { approvals: InboxApproval[]; waiting: (WaitingItem & { pc?: Pc })[]; tasks: Inbox['tasks'] };
 
 type Ctx = {
   ready: boolean;
   store: AppStore;
   sync: SyncClient;
   runner: RoomRunner;
+  skills: SkillStore; // 스킬 보관함, this phone only
   mac: MacClient | null;
   macStatus: MacStatus;
   macSessions: MacSession[] | null;
-  inbox: Inbox | null;
-  typing: Record<string, string | null>; // roomId → who is answering
+  inbox: AllInbox;
+  approval: (id: string) => InboxApproval | null; // also one that was just answered
+  decide: (id: string, d: Decision) => Promise<Decided>;
+  diff: (id: string) => Promise<FileDiff[]>;
+  push: Push;
+  answerer: Answerer; // computer's subscription → API → wait
+  setAutoApi: (v: boolean) => Promise<void>;
+  typing: Record<string, Typing | null>; // roomId → who is answering, and what is written so far
   version: number; // bumps on any change, so screens re-render
   onboarded: boolean;
   setOnboarded: (v: boolean) => Promise<void>;
@@ -53,7 +71,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       randomBytes: (n) => new Uint8Array(C.randomBytes(n)),
       deviceName: Device.modelName || (Platform.OS === 'ios' ? 'iPhone' : 'Android'),
     });
-    return { kv, store, sync, runner: new RoomRunner(store) };
+    const skills = new SkillStore(kv);
+    const answerer = new Answerer(sync);
+    const remote = new RemoteInbox(sync, kv);
+    return { kv, store, sync, skills, answerer, remote, runner: new RoomRunner(store, undefined, skills, answerer) };
   }, []);
   const [ready, setReady] = useState(false);
   const [version, setVersion] = useState(0);
@@ -62,36 +83,73 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [link, setLink] = useState<MacLink | null>(null);
   const [macStatus, setMacStatus] = useState<MacStatus>({ state: 'none' });
   const [macSessions, setMacSessions] = useState<MacSession[] | null>(null);
-  const [inbox, setInbox] = useState<Inbox | null>(null);
-  const [typing, setTyping] = useState<Record<string, string | null>>({});
+  const [macInbox, setInbox] = useState<Inbox | null>(null);
+  const answered = useRef(new Map<string, InboxApproval>()); // over the direct link, for the approval screen
+  const [typing, setTyping] = useState<Record<string, Typing | null>>({});
+  const push = useMemo(() => new Push(core.sync, core.kv, () => setVersion((v) => v + 1)), [core]);
   const mac = useMemo(() => (link ? new MacClient(link) : null), [link]);
   const foreground = useRef(true);
 
   useEffect(() => {
     (async () => {
       await core.store.load();
+      await core.skills.load();
       await core.sync.load();
+      await core.remote.load();
+      await push.load();
+      core.answerer.autoApi = (await core.kv.get('app.autoApi')) !== '0';
       setOnboardedState((await core.kv.get('app.onboarded')) === '1');
       const raw = await secureSecrets.get('mac.link');
       if (raw) setLink(JSON.parse(raw));
       setReady(true);
       if (core.sync.signedIn) core.sync.start();
+      push.register();
     })();
-    const offStore = core.store.onChange(bump);
-    const offSync = core.sync.onStatus(bump);
-    const offRun = core.runner.on((roomId: string, e: RunEvent) => {
-      if (e.type === 'typing') setTyping((t) => ({ ...t, [roomId]: e.name }));
-      if (e.type === 'idle') setTyping((t) => ({ ...t, [roomId]: null }));
+    const offStore = core.store.onChange((type) => {
+      bump();
+      if (type === 'settings') core.runner.resumeWaiting().catch(() => {}); // a key was connected
     });
-    // Long-poll only while the app is on screen; the OS stops it in the background anyway.
+    let account = '';
+    const offSync = core.sync.onStatus(() => {
+      bump();
+      const now = core.sync.info().deviceId || '';
+      if (now === account) return;
+      if (account && !now) core.remote.clear();
+      account = now;
+      push.register();
+    });
+    const offToken = Notifications.addPushTokenListener((t) => push.register(String(t.data))); // a new or late address
+    const offRemote = core.remote.onChange(bump);
+    const offLive = core.sync.onLive((type) => {
+      if (type === 'message') return;
+      bump();
+      if (type === 'devices') core.runner.resumeWaiting().catch(() => {});
+    });
+    const offSkills = core.skills.onChange(bump);
+    const offRun = core.runner.on((roomId: string, e: RunEvent) => {
+      if (e.type === 'typing') setTyping((t) => ({ ...t, [roomId]: { name: e.name, where: e.where } }));
+      if (e.type === 'partial') setTyping((t) => ({ ...t, [roomId]: { ...t[roomId], name: e.name, text: e.text, via: e.via } }));
+      if (e.type === 'idle') {
+        setTyping((t) => ({ ...t, [roomId]: null }));
+        // It answered, so older questions still waiting can go now too.
+        if (core.store.getRoom(roomId)?.messages.at(-1)?.author.type === 'agent') core.runner.resumeWaiting().catch(() => {});
+      }
+    });
+    // Connected only while the app is on screen; the OS stops it in the background anyway.
     const sub = AppState.addEventListener('change', (st) => {
       foreground.current = st === 'active';
-      if (st === 'active') core.sync.start();
-      else core.sync.stop();
+      if (st === 'active') {
+        core.sync.start();
+        push.register();
+      } else core.sync.stop();
     });
     return () => {
+      offToken.remove();
       offStore();
       offSync();
+      offRemote();
+      offLive();
+      offSkills();
       offRun();
       sub.remove();
       core.sync.stop();
@@ -127,6 +185,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(t);
   }, [mac]);
 
+  // The same request can come both ways: the direct link wins while it works.
+  const macPc: Pc = { id: 'mac', name: macStatus.name ? shortPc(macStatus.name) : '맥', online: macStatus.state === 'connected' };
+  const direct = macStatus.state === 'connected' ? macInbox : null;
+  const inbox = useMemo<AllInbox>(() => {
+    const far = core.remote.inbox();
+    const a = direct || macInbox || { approvals: [], waiting: [], tasks: [] };
+    const here = <X extends { id: string }>(l: X[], id: string) => l.some((x) => x.id === id);
+    const pending = a.approvals.filter((x) => (x.state || 'pending') === 'pending' && core.remote.approval(x.id)?.decidedAt == null);
+    return {
+      approvals: [...pending.map((x) => ({ ...x, pc: core.remote.approval(x.id)?.pc || macPc, direct: true })), ...far.approvals.filter((x) => !here(pending, x.id) && !answered.current.has(x.id))],
+      waiting: [...a.waiting, ...far.waiting.filter((x) => !here(a.waiting, x.id))],
+      tasks: [...a.tasks, ...far.tasks.filter((x) => !here(a.tasks, x.id))],
+    };
+  }, [macInbox, macStatus, version]);
+  useEffect(() => {
+    if (ready) push.tidy(inbox.approvals.length);
+  }, [ready, inbox.approvals.length]);
+
   const value: Ctx = {
     ready,
     ...core,
@@ -134,12 +210,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
     macStatus,
     macSessions,
     inbox,
+    push,
+    approval(id) {
+      const far = core.remote.approval(id);
+      return answered.current.get(id) || (far?.decidedAt ? far : null) || inbox.approvals.find((a) => a.id === id) || far;
+    },
+    async decide(id, d) {
+      if (!direct || !mac || (d !== 'revert' && !direct.approvals.some((a) => a.id === id)) || (d === 'revert' && !answered.current.has(id))) return core.remote.decide(id, d);
+      const pc = core.remote.approval(id)?.pc || macPc;
+      try {
+        const a = await mac.decide(id, d);
+        answered.current.set(id, { ...a, pc, direct: true });
+        await refreshMac();
+        return { ok: true, approval: a };
+      } catch (err: any) {
+        return err.offline ? core.remote.decide(id, d) : { ok: false, code: 'failed', message: err.message };
+      }
+    },
+    diff: (id) => (direct && mac && !core.remote.approval(id)?.pc.online ? mac.diff(id) : core.remote.diff(id)),
     typing,
     version,
     onboarded,
     async setOnboarded(v) {
       await core.kv.set('app.onboarded', v ? '1' : '0');
       setOnboardedState(v);
+    },
+    async setAutoApi(v) {
+      core.answerer.autoApi = v;
+      await core.kv.set('app.autoApi', v ? '1' : '0');
+      bump();
     },
     async pair(address, code) {
       const l = await pairMac(address, code);
@@ -157,16 +256,4 @@ export function AppProvider({ children }: { children: ReactNode }) {
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }
 
-// "방금", "3분 전", "어제", "12월 9일"
-export function ago(iso?: string) {
-  if (!iso) return '';
-  const t = new Date(iso).getTime();
-  const d = Date.now() - t;
-  if (!isFinite(d)) return '';
-  if (d < 60_000) return '방금';
-  if (d < 3600_000) return `${Math.floor(d / 60_000)}분 전`;
-  if (d < 86400_000) return `${Math.floor(d / 3600_000)}시간 전`;
-  if (d < 2 * 86400_000) return '어제';
-  const dt = new Date(t);
-  return `${dt.getMonth() + 1}월 ${dt.getDate()}일`;
-}
+export { ago } from '../core/time';

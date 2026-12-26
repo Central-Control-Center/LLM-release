@@ -1,31 +1,20 @@
 // "AI 연결 도우미": what each AI needs, whether it is ready on this computer,
 // and which ones to recommend for a given need (free / local / quality).
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 import { providers } from './providers.js';
+import { probeMuse } from './museCode.js';
+import { ACCOUNT_KINDS, accountStatus } from './cliAccounts.js';
+import { antigravityStatus, geminiCliStatus } from './googleCli.js';
 
 // cost: 'free' (no payment at all), 'free-quota' (free with daily limits), 'paid'
 // where: 'local' (runs on this computer), 'cloud'
 // quality: rough 1–3 guide for recommendation order only.
 export const CATALOG = [
   {
-    id: 'gemini-cli',
-    strengths: '아주 긴 문서와 자료 정리, 최신 정보와 구글 지식, 여러 관점 요약',
-    name: 'Gemini CLI',
-    kind: 'cli',
-    cost: 'free-quota',
-    where: 'cloud',
-    quality: 3,
-    summary: '개인 Google 계정으로 로그인하면 키 없이 무료 할당량(하루 약 1,000회 요청)으로 쓸 수 있어요.',
-    steps: [
-      { text: 'Node.js가 있다면 터미널에서 설치', command: 'npm install -g @google/gemini-cli' },
-      { text: '한 번 실행해서 "Login with Google"로 로그인', command: 'gemini' },
-    ],
-    login: (home) => fs.existsSync(path.join(home, '.gemini', 'oauth_creds.json')),
-  },
-  {
     id: 'codex-cli',
+    account: true, // "계정으로 연결": the app installs it and opens OpenAI's own login
+    accountName: 'ChatGPT',
+    method: 'Codex 공식 로그인 · Plus·Pro 주간 사용량에서 나가요 · Free는 조금만 돼요',
     strengths: '코드 작성·수정·디버깅, 단계별 구현 계획, 기술적 정확성',
     name: 'Codex CLI',
     kind: 'cli',
@@ -37,10 +26,56 @@ export const CATALOG = [
       { text: '터미널에서 설치', command: 'npm install -g @openai/codex' },
       { text: 'ChatGPT 계정으로 로그인', command: 'codex login' },
     ],
-    login: (home) => fs.existsSync(path.join(home, '.codex', 'auth.json')),
+  },
+  {
+    id: 'antigravity-cli',
+    method: 'Google 계정 로그인 · 내 컴퓨터 터미널',
+    isNew: true,
+    strengths: '구글의 최신 Gemini 모델로 코드와 설계, 긴 자료 정리',
+    name: '안티그래비티 CLI',
+    kind: 'cli',
+    cost: 'free-quota',
+    where: 'cloud',
+    quality: 3,
+    summary: 'Google 계정으로 로그인해서 키 없이 써요. 이 앱에서는 읽기만 하는 계획 모드로 불러서 파일을 고치거나 명령을 실행하지 않아요.',
+    steps: [
+      { text: '터미널에서 설치', command: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
+      { text: 'Google 계정으로 로그인', command: 'agy login' },
+    ],
+  },
+  {
+    id: 'muse-cli',
+    account: true, // shown under "계정으로 연결" with a login button instead of install steps
+    method: 'Meta 공식 로그인 · Muse Code 구독 한도에서 나가요 · 월 $5부터, 무료 플랜 없음',
+    isNew: true,
+    strengths: '코드 작성과 검토, 단계가 많은 일, 다른 회사 모델의 시각',
+    name: 'Muse Code',
+    kind: 'cli',
+    cost: 'paid',
+    where: 'cloud',
+    quality: 3,
+    summary: 'Meta 계정으로 로그인해서 API 키 없이 써요. 복사해서 붙여 넣는 Muse 앱과는 따로예요.',
+    steps: [],
+  },
+  {
+    id: 'gemini-cli',
+    onlyIfInstalled: true, // personal Google login ended 2026-06-18: not offered to newcomers
+    method: 'API 키나 회사 계정만 · 내 컴퓨터 터미널',
+    strengths: '아주 긴 문서와 자료 정리, 최신 정보와 구글 지식, 여러 관점 요약',
+    name: 'Gemini CLI',
+    kind: 'cli',
+    cost: 'free-quota',
+    where: 'cloud',
+    quality: 3,
+    summary: '개인 Google 계정으로는 더 쓸 수 없어요. API 키나 회사 계정(Google Cloud)으로 로그인했다면 계속 쓸 수 있어요.',
+    steps: [
+      { text: '구글 계정 로그인으로 쓰려면 후속 프로그램인 안티그래비티 CLI 설치', command: 'curl -fsSL https://antigravity.google/cli/install.sh | bash' },
+      { text: '또는 Gemini API 무료 키 만들기', link: 'https://aistudio.google.com/apikey' },
+    ],
   },
   {
     id: 'ollama',
+    method: '내 컴퓨터에서 실행 · 인터넷 없이',
     strengths: '인터넷 없이 내 컴퓨터에서 처리해야 하는 개인적이거나 민감한 내용, 짧고 가벼운 질문',
     name: 'Ollama',
     kind: 'local',
@@ -56,6 +91,7 @@ export const CATALOG = [
   },
   {
     id: 'gemini',
+    method: 'Google AI Studio 무료 키',
     strengths: '아주 긴 문서와 자료 정리, 최신 정보와 구글 지식, 여러 관점 요약',
     name: 'Gemini API',
     kind: 'key',
@@ -68,6 +104,7 @@ export const CATALOG = [
   },
   {
     id: 'groq',
+    method: '무료 키 · 답이 아주 빨라요',
     strengths: '아주 빠른 짧은 답변, 아이디어를 빠르게 많이 내기',
     name: 'Groq',
     kind: 'key',
@@ -80,6 +117,7 @@ export const CATALOG = [
   },
   {
     id: 'openrouter',
+    method: '무료 키 하나로 여러 회사 모델',
     strengths: '다양한 오픈 모델의 다른 시각, 두 번째 의견',
     name: 'OpenRouter 무료 모델',
     kind: 'key',
@@ -91,7 +129,36 @@ export const CATALOG = [
     steps: [{ text: 'OpenRouter에서 API 키 만들기', link: 'https://openrouter.ai/keys' }],
   },
   {
+    id: 'exaone',
+    method: 'LG 무료 키 · 한국어에 강해요',
+    isNew: true,
+    strengths: '자연스러운 한국어 글쓰기와 요약, 한국 관련 지식',
+    name: '엑사원 (LG K-EXAONE)',
+    kind: 'key',
+    cost: 'free-quota',
+    where: 'cloud',
+    quality: 2,
+    keyName: 'EXAONE_API_KEY',
+    summary: 'LG AI 연구원이 무료로 여는 한국어 특화 모델이에요. 키는 30일마다 새로 받아야 하고, 초당 1회 정도로 천천히 불러요.',
+    steps: [{ text: 'EXAONE API 사이트에서 무료 키 받기', link: 'https://docs.exaone.ai' }],
+  },
+  {
+    id: 'nvidia',
+    method: '무료 키 · 분당 40회까지',
+    isNew: true,
+    strengths: 'Llama·Qwen·Mistral 같은 오픈 모델의 다른 시각',
+    name: 'NVIDIA NIM',
+    kind: 'key',
+    cost: 'free-quota',
+    where: 'cloud',
+    quality: 2,
+    keyName: 'NVIDIA_API_KEY',
+    summary: 'NVIDIA 개발자 계정으로 무료 키를 받아 여러 오픈 모델을 써요. 개발·평가용이라 분당 40회까지예요.',
+    steps: [{ text: 'build.nvidia.com에서 API 키 만들기', link: 'https://build.nvidia.com/settings/api-keys' }],
+  },
+  {
     id: 'huggingface',
+    method: '토큰 · 크레딧 필요',
     strengths: '오픈 모델의 다른 시각, 특정 분야 특화 모델',
     name: 'Hugging Face',
     kind: 'key',
@@ -104,6 +171,9 @@ export const CATALOG = [
   },
   {
     id: 'claude-cli',
+    account: true, // "계정으로 연결": the app installs it and opens Anthropic's own login
+    accountName: 'Claude',
+    method: 'Claude Code 공식 로그인 · 평소 Claude 구독 한도에서 나가요',
     strengths: '섬세한 글쓰기와 문서 다듬기, 코드 리뷰와 설계, 꼼꼼한 추론',
     name: 'Claude Code',
     kind: 'cli',
@@ -115,10 +185,10 @@ export const CATALOG = [
       { text: '터미널에서 설치', command: 'npm install -g @anthropic-ai/claude-code' },
       { text: '실행 후 /login 으로 Claude 계정 로그인', command: 'claude' },
     ],
-    login: (home) => fs.existsSync(path.join(home, '.claude', '.credentials.json')) || null, // macOS keeps it in Keychain: unknown
   },
   {
     id: 'anthropic',
+    method: '사용한 만큼 결제하는 키',
     strengths: '섬세한 글쓰기와 문서 다듬기, 코드 리뷰와 설계, 꼼꼼한 추론',
     name: 'Claude API',
     kind: 'key',
@@ -131,6 +201,7 @@ export const CATALOG = [
   },
   {
     id: 'openai',
+    method: '사용한 만큼 결제하는 키 · 호환 서버 주소도 가능',
     strengths: '폭넓은 일반 지식, 구조화된 답변, 코드와 데이터 처리',
     name: 'OpenAI API',
     kind: 'key',
@@ -144,6 +215,7 @@ export const CATALOG = [
   // Apps without an API: joined through copy & paste in the room.
   {
     id: 'manual-pickle',
+    method: 'AI 비서 · 피클 앱에 복사해 붙여 넣기',
     provider: 'manual',
     roomName: '피클',
     role: 'worker',
@@ -160,6 +232,7 @@ export const CATALOG = [
   },
   {
     id: 'manual-muse',
+    method: 'AI 비서 · Muse 앱에 복사해 붙여 넣기',
     provider: 'manual',
     roomName: 'Muse',
     role: 'reviewer',
@@ -176,6 +249,7 @@ export const CATALOG = [
   },
   {
     id: 'manual-duet',
+    method: 'AI 비서 · Duet에 복사해 붙여 넣기',
     provider: 'manual',
     roomName: 'Claude Duet',
     role: 'worker',
@@ -191,6 +265,7 @@ export const CATALOG = [
   },
   {
     id: 'manual-app',
+    method: 'AI 비서 · 쓰던 AI 앱에 복사해 붙여 넣기',
     provider: 'manual',
     roomName: 'ChatGPT 앱',
     role: 'worker',
@@ -219,6 +294,17 @@ async function ollamaStatus(settings) {
   }
 }
 
+// Asks Muse Code itself. When it can't answer (offline), someone who was signed in before stays connected.
+async function museStatus(settings, home) {
+  const probe = await probeMuse(settings, { home });
+  const model = settings.MUSE_MODEL || '';
+  if (probe.status === 'ready') return { status: 'ready', detail: '로그인됨', usage: probe.usage, model };
+  if (probe.status === 'unknown' && settings.MUSE_SEEN) return { status: 'ready', detail: '사용량을 읽지 못했어요', usage: null, model };
+  if (probe.status === 'needs-subscription') return { status: 'needs-subscription', detail: '로그인은 됐는데 Muse Code 구독이 없어요' };
+  if (probe.status === 'not-installed') return { status: 'not-installed', detail: '로그인할 때 앱이 설치해요' };
+  return { status: 'needs-login', detail: '로그인이 필요해요', expired: !!settings.MUSE_SEEN };
+}
+
 export async function setupStatus(settings, { home = process.env.LLMCC_HOME || os.homedir() } = {}) {
   const out = [];
   for (const item of CATALOG) {
@@ -226,18 +312,15 @@ export async function setupStatus(settings, { home = process.env.LLMCC_HOME || o
     let st;
     if (item.kind === 'manual') st = { status: 'ready', detail: '복사·붙여넣기로 참여 (키·설치 불필요)' };
     else if (item.id === 'ollama') st = await ollamaStatus(settings);
-    else if (item.kind === 'cli') {
-      if (!p.configured(settings)) st = { status: 'not-installed', detail: '설치되어 있지 않아요' };
-      else {
-        const loggedIn = item.login ? item.login(home) : null;
-        st = loggedIn === false
-          ? { status: 'needs-login', detail: '설치됨, 로그인이 필요해요' }
-          : { status: 'ready', detail: loggedIn ? '설치·로그인됨' : '설치됨 (테스트로 로그인 확인)' };
-      }
-    } else {
+    else if (item.id === 'muse-cli') st = await museStatus(settings, home);
+    else if (ACCOUNT_KINDS[item.id]) st = await accountStatus(item.id, settings, home);
+    else if (item.id === 'antigravity-cli') st = await antigravityStatus(settings);
+    else if (item.id === 'gemini-cli') st = p.configured(settings) ? geminiCliStatus(home) : { status: 'not-installed', detail: '설치되어 있지 않아요' };
+    else {
       st = p.configured(settings) ? { status: 'ready', detail: '키 등록됨' } : { status: 'needs-key', detail: '키가 필요해요' };
     }
-    const { login, ...rest } = item;
+    const { onlyIfInstalled, ...rest } = item;
+    if (onlyIfInstalled && st.status === 'not-installed') continue;
     out.push({ ...rest, label: p.label, defaultModel: p.defaultModel, ...st });
   }
   return out;

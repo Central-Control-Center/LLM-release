@@ -4,7 +4,8 @@
 import type { KV, Room, SessionSnapshot } from './types.ts';
 
 export const SECRET_KEYS = ['GEMINI_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'HF_TOKEN'] as const;
-export const SHARED_KEYS = ['OPENAI_BASE_URL'] as const;
+// INSTRUCTIONS / AI_INSTRUCTIONS: 내 기본 지침 and AI별 기본 지침 (core/rooms.ts), same as the Mac app.
+export const SHARED_KEYS = ['OPENAI_BASE_URL', 'INSTRUCTIONS', 'AI_INSTRUCTIONS'] as const;
 export type SettingKey = (typeof SECRET_KEYS)[number] | (typeof SHARED_KEYS)[number];
 export type Settings = Partial<Record<SettingKey, string>>;
 

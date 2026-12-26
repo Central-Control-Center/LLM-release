@@ -7,18 +7,32 @@ import { fileURLToPath } from 'node:url';
 import { Store } from './src/store.js';
 import { providerInfo, listModels, chat as providerChat } from './src/providers.js';
 import { setupStatus, recommend, readyProviders } from './src/setup.js';
-import { RoomRunner, makeRoom, makeParticipant } from './src/rooms.js';
+import { forgetAntigravityProbe } from './src/googleCli.js';
+import { RoomRunner, makeRoom, makeParticipant, cleanRules, cleanAskFor, RULES_MAX, LEAD_RULES_MAX, draftRules, llmNameOf, parseAiInstructions, serializeAiInstructions, cleanInstructionSkip, INSTRUCTION_MODES, INSTRUCTIONS_MAX, AI_INSTRUCTIONS_MAX } from './src/rooms.js';
+import { aiStatus } from './src/aiStatus.js';
+import { contextInfo, draftSummary, continueRoom } from './src/continueRoom.js';
+import { hookKey, hookPrefs, saveHook, postHook, deliverTurn, POLL_MINUTES } from './src/hooks.js';
 import { SessionLibrary } from './src/importers/index.js';
 import { makeGuard, SECURITY_HEADERS, isLoopback } from './src/security.js';
 import { SyncEngine } from './src/sync/engine.js';
 import { Notifier } from './src/notify.js';
-import { EditStore, editSummary, workPrefs, checkFolder, allowedFolder } from './src/work.js';
+import { EditStore, editDiff, editSummary, workPrefs, checkFolder, allowedFolder } from './src/work.js';
 import { resumeCommand, openInTerminal } from './src/sessionStatus.js';
+import { SkillStore, TARGETS, PACKS, findGithubSkills, packSkills } from './src/skills.js';
+import { RoomKeyStore, SCOPES, RECENT_LIMIT } from './src/roomKeys.js';
+import { createRoomMcp } from './src/mcp.js';
+import { MuseAccount } from './src/museAccount.js';
+import { CliAccount, ACCOUNT_KINDS, forgetAccountProbe } from './src/cliAccounts.js';
+import { forgetProbe } from './src/museCode.js';
+import { HubAnswer } from './src/hubAnswer.js';
+import { HubInbox } from './src/hubInbox.js';
+import { OutsideLink, checkRelay } from './src/outside.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const SECRET_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'HF_TOKEN'];
-const SETTING_KEYS = [...SECRET_KEYS, 'OPENAI_BASE_URL', 'OLLAMA_BASE_URL', 'GEMINI_CLI_PATH', 'CODEX_CLI_PATH', 'CLAUDE_CLI_PATH', 'CUSTOM_SOURCES'];
+const SUMMARY_TIMEOUT_MS = Number(process.env.LLMCC_SUMMARY_TIMEOUT_MS || 90_000);
+const SECRET_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'OPENROUTER_API_KEY', 'GROQ_API_KEY', 'HF_TOKEN', 'EXAONE_API_KEY', 'NVIDIA_API_KEY'];
+const SETTING_KEYS = [...SECRET_KEYS, 'OPENAI_BASE_URL', 'OLLAMA_BASE_URL', 'GEMINI_CLI_PATH', 'CODEX_CLI_PATH', 'CLAUDE_CLI_PATH', 'ANTIGRAVITY_CLI_PATH', 'MUSE_CLI_PATH', 'CUSTOM_SOURCES'];
 const SOURCE_LABEL = { 'claude-code': 'Claude Code', codex: 'Codex', 'gemini-cli': 'Gemini CLI', 'copilot-cli': 'Copilot CLI', opencode: 'OpenCode', pi: 'pi', chatgpt: 'ChatGPT', 'claude-ai': 'Claude.ai', upload: '업로드' };
 
 export function createApp({
@@ -30,24 +44,60 @@ export function createApp({
   syncFetch,
   syncLive = true,
   syncKdf,
+  hubAis, // what this computer can answer phones with (tests pass a fake list)
   deviceName,
   token = process.env.LLMCC_TOKEN || '',
   opener = openInTerminal, // (command) → { opened, reason? }: opens a session in its own tool
-  notifyFetch, // fetch used for ntfy pushes (tests pass a fake)
+  hookFetch = (...a) => fetch(...a), // fetch used for AI webhooks (tests pass a fake)
   livePoll = true, // watch session files for status changes in the background
   allowedHosts = (process.env.LLMCC_ALLOWED_HOSTS || '').split(',').filter(Boolean),
+  skillFetch, // fetch used for GitHub skill imports (tests pass a fake)
+  museFetch, // fetch used for the Muse Code installer (tests pass a fake)
+  accountFetch, // fetch used for the Claude Code / Codex installers (tests pass a fake)
+  outsideWebSocket, // WebSocket class for the 바깥에서 들어오기 relay link (tests pass a fake)
+  outsideLive = true, // connect to the relay when 바깥에서 들어오기 is on
 } = {}) {
   const guard = makeGuard({ token, allowedHosts });
   const store = new Store(dataDir);
   const edits = new EditStore(path.join(dataDir, 'edits'));
-  const notifier = new Notifier({ store, ...(notifyFetch ? { fetchImpl: notifyFetch } : {}) });
+  const notifier = new Notifier({ store });
+  const muse = new MuseAccount({ store, notifier, home: home || process.env.LLMCC_HOME || undefined, ...(museFetch ? { fetchImpl: museFetch } : {}) });
+  // "계정으로 연결" rows other than Muse Code: one CliAccount per official program (Figma v0.3.0 28–29).
+  const accounts = Object.fromEntries(Object.keys(ACCOUNT_KINDS).map((id) => [id, new CliAccount(id, { store, home: home || process.env.LLMCC_HOME || undefined, ...(accountFetch ? { fetchImpl: accountFetch } : {}) })]));
+  // 스킬 보관함: device-local, and installs into CLI skill folders under `home`.
+  const skills = new SkillStore(path.join(dataDir, 'skills.json'), { home: home || process.env.LLMCC_HOME || undefined });
   const runner = new RoomRunner(store, {
     edits,
+    skills,
     ...(chatFn ? { chatFn } : {}),
     ...(limits ? { limits } : {}),
     // AIs connected right now (mock excluded), best first; used for auto participants.
     available: available || (async () => (await readyProviders(store.getSettings(), { home })).filter((a) => a.id !== 'mock')),
   });
+  // A copy & paste AI with a webhook gets its turn pushed right away (screen 21).
+  runner.onManual = ({ roomId, room, agent, requestId, prompt }) =>
+    deliverTurn({
+      store,
+      fetchImpl: hookFetch,
+      agent,
+      payload: {
+        type: 'turn',
+        room: { id: roomId, title: room?.title || '' },
+        ai: agent.name,
+        llm: agent.llm || agent.name,
+        requestId,
+        prompt,
+        reply: { method: 'POST', path: '/api/hooks/reply', body: { requestId, reply: '답 내용' } },
+      },
+      onSwitch: ({ fallback }) =>
+        runner.addSystemMessage(roomId, `${agent.name} 웹훅이 3번 연달아 실패해서 ${fallback === 'poll' ? `${POLL_MINUTES}분마다 확인하는 방식` : '붙여넣기'}으로 바꿨어요. 설정 > AI 연결에서 다시 켤 수 있어요.`, '새 글 알림'),
+    }).catch(() => null);
+  // 방 주소: AIs join a room by themselves over MCP with their own key (Figma v0.3.0 22–23).
+  runner.setMaxListeners(0); // wait_for_turn listens on runner events
+  const roomKeys = new RoomKeyStore(path.join(dataDir, 'roomkeys.json'));
+  const roomMcp = createRoomMcp({ store, runner, keys: roomKeys });
+  const outside = new OutsideLink({ dir: dataDir, keys: roomKeys, mcp: roomMcp, ...(outsideWebSocket ? { WebSocketImpl: outsideWebSocket } : {}) });
+  if (outsideLive) outside.start();
   const library = new SessionLibrary({
     home,
     importsDir: store.importsDir(),
@@ -64,12 +114,18 @@ export function createApp({
     ...(syncFetch ? { fetchImpl: syncFetch } : {}),
     ...(syncKdf ? { kdf: syncKdf } : {}),
     ...(deviceName ? { deviceName } : {}),
+    onLive: (...a) => {
+      hubAnswer.handle(...a);
+      hubInbox.handle(...a);
+    },
     onRemoteChange: ({ rooms, deleted }) => {
       for (const id of [...rooms, ...deleted]) {
         for (const res of sseClients.get(id) || []) res.write(`event: synced\ndata: ${JSON.stringify({ roomId: id, deleted: deleted.has(id) })}\n\n`);
       }
     },
   });
+  // The phone asks over the hub, this computer's own signed-in AIs answer (Figma v0.3.0 37).
+  const hubAnswer = new HubAnswer({ sync, store, home, ...(chatFn ? { chatFn } : {}), ...(hubAis ? { listAis: hubAis } : {}), onChange: () => broadcast('sync', { live: sync.liveInfo() }) });
   const getSession = (id) => (String(id).startsWith('r_') ? sync.remoteSession(id) : library.get(id));
 
   // ---- app-wide event stream (/api/events): notifications, inbox, session status ----
@@ -77,8 +133,14 @@ export function createApp({
   const broadcast = (type, data) => {
     for (const res of eventClients) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
-  const inboxChanged = () => broadcast('inbox', { changed: true });
-  notifier.on('notify', (n) => broadcast('notify', n));
+  const inboxChanged = () => {
+    broadcast('inbox', { changed: true });
+    hubInbox.changed();
+  };
+  notifier.on('notify', (n) => {
+    broadcast('notify', n);
+    hubInbox.notify(n);
+  });
   const subj = (name) => {
     const c = String(name).charCodeAt(String(name).length - 1);
     return name + (c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 ? '이' : '가');
@@ -96,16 +158,26 @@ export function createApp({
         const r = room();
         if (!r) return;
         const fresh = r.messages.slice(count);
-        const failed = fresh.filter((m) => m.error);
+        // A muted AI (bell off in the AI status tab) never raises a notification of its own.
+        const muted = new Set(r.participants.filter((p) => p.muted).map((p) => p.id));
+        const failed = fresh.filter((m) => m.error && !muted.has(m.author.id));
         if (failed.length) notifier.notify({ kind: 'failed', title: `${r.title}: ${subj(failed[0].author.name)} 실패했어요`, body: '대화방에서 다시 보내거나 빼고 이어갈 수 있어요', roomId });
         else if (Date.now() - at >= 20000 && fresh.some((m) => m.author.type === 'agent')) notifier.notify({ kind: 'done', title: `${r.title}: 맡긴 일이 끝났어요`, roomId });
       }
       inboxChanged();
+    } else if (type === 'message' && data.approval?.state === 'pending') {
+      const r = room();
+      notifier.notify({ kind: 'waiting', title: `${subj(data.author.name)} 승인을 기다려요`, body: `${r?.title || ''} · ${data.approval.text}`, roomId, key: `approval:${data.id}`, topic: 'approval' });
+      inboxChanged();
+    } else if (type === 'message' && data.kind === 'no-owner') {
+      const r = room();
+      notifier.notify({ kind: 'waiting', title: '맡을 AI가 없는 일이 있어요', body: `${r?.title || ''} · ${data.task}`, roomId, key: `no-owner:${data.id}` });
     } else if (type === 'message' && data.kind === 'manual') {
       const r = room();
+      if (r?.participants.find((p) => p.id === data.agentId)?.muted) return;
       notifier.notify({ kind: 'waiting', title: `${subj(data.author.name)} 내 답을 기다려요`, body: r?.title || '', roomId, key: `manual:${data.requestId}` });
     } else if (type === 'edit' && data.state === 'pending') {
-      notifier.notify({ kind: 'waiting', title: `${subj(data.agent.name)} 파일 ${data.files.length}개를 고치려 해요`, body: `${data.roomTitle} · 허락이 필요해요`, roomId, key: `edit:${data.id}` });
+      notifier.notify({ kind: 'waiting', title: `${subj(data.agent.name)} 파일 ${data.files.length}개를 고치려 해요`, body: `${data.roomTitle} · 허락이 필요해요`, roomId, key: `edit:${data.id}`, topic: 'approval', editId: data.id });
       inboxChanged();
     } else if (type === 'edit' || type === 'tasks') inboxChanged();
     else if (type === 'round') {
@@ -176,6 +248,26 @@ export function createApp({
     tasks.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
     return { approvals, waiting, tasks: tasks.slice(0, 50) };
   };
+  // One answer to a file change, from this window, the same Wi-Fi or a phone over the hub (by).
+  const decideEdit = (id, decision, by = null) => {
+    const before = edits.get(id);
+    if (!before) throw Object.assign(new Error('허락 요청을 찾지 못했어요'), { status: 404 });
+    let e;
+    try {
+      e = edits.decide(id, decision, allowedFolder(workPrefs(store.getSettings()), before.folder), by);
+    } catch (err) {
+      runner.editDecided(edits.get(id));
+      throw err;
+    }
+    runner.editDecided(e);
+    const n = e.files.length;
+    const text = { applied: `${e.agent.name}의 제안대로 파일 ${n}개를 고쳤어요.`, rejected: `${e.agent.name}의 파일 수정 제안을 거절했어요. 파일은 그대로예요.`, reverted: `고쳤던 파일 ${n}개를 원래대로 되돌렸어요.` }[e.state];
+    if (text && store.getRoom(e.roomId)) runner.addSystemMessage(e.roomId, text, '실제 작업 모드');
+    return e;
+  };
+  // 내 차례 and approvals for the owner's phone over the hub (Figma v0.3.0 39-1, M22).
+  const hubInbox = new HubInbox({ sync, edits, inbox, decide: decideEdit, phoneOn: () => notifier.prefs().phone });
+
   // Jobs cut off by the last shutdown can be resumed from the room.
   runner.recover();
 
@@ -227,6 +319,75 @@ export function createApp({
 
     if (!p.startsWith('/api/')) return serveStatic(res, p);
 
+    // ---- 방 주소 (Figma v0.3.0 22–23): keys, outside link, log ----
+    const keyAddress = (k, secret) => {
+      if (k.where === 'outside') return { url: `${outside.publicBase()}/mcp/k/${secret}` };
+      const port = req.socket.localPort;
+      return { url: `http://127.0.0.1:${port}/mcp/r/${k.roomId}`, urlWithKey: `http://127.0.0.1:${port}/mcp/k/${secret}` };
+    };
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/keys$/))) {
+      const room = store.getRoom(g[1]);
+      if (!room) return send(res, 404, { error: 'room not found' });
+      if (req.method === 'GET') return send(res, 200, { keys: roomKeys.list(room.id), outside: outside.info() });
+      if (req.method === 'POST') {
+        const body = await readJson(req);
+        const scope = SCOPES.includes(body.scope) ? body.scope : 'recent';
+        const msgs = (room.messages || []).filter((x) => !x.error && x.kind !== 'manual' && x.kind !== 'skill');
+        const all = room.messages || [];
+        const afterId = scope === 'all' || !all.length ? null : scope === 'new' ? all.at(-1).id : msgs.length > RECENT_LIMIT ? msgs[msgs.length - RECENT_LIMIT - 1].id : null;
+        try {
+          const { key, secret } = roomKeys.create({ roomId: room.id, name: body.name, where: body.where, perm: body.perm, scope, days: Number(body.days || 7), afterId });
+          runner.addSystemMessage(room.id, `${key.name} 방 주소를 만들었어요 · ${key.perm === 'write' ? '읽고 쓰기' : '읽기만'} · ${key.where === 'outside' ? '바깥' : '내 컴퓨터'} · ${Math.round((Date.parse(key.expiresAt) - Date.parse(key.createdAt)) / 86400e3)}일 동안`, '방 주소');
+          return send(res, 201, { key, secret, ...keyAddress(key, secret) });
+        } catch (err) {
+          return send(res, 400, { error: err.message });
+        }
+      }
+    }
+    if (p === '/api/roomkeys' && req.method === 'GET') {
+      const titles = Object.fromEntries(store.listRooms().map((r) => [r.id, r.title]));
+      const withTitle = (x) => ({ ...x, roomTitle: titles[x.roomId] || '(지운 방)' });
+      return send(res, 200, { keys: roomKeys.list().map(withTitle), log: roomKeys.log(100).map(withTitle), outside: outside.info() });
+    }
+    if (p === '/api/roomkeys/revoke-all' && req.method === 'POST') {
+      const body = await readJson(req);
+      const n = roomKeys.revokeAll(body.roomId || null);
+      return send(res, 200, { revoked: n });
+    }
+    if ((g = m(/^\/api\/roomkeys\/(rk_[\w]+)$/))) {
+      const k = roomKeys.list().find((x) => x.id === g[1]);
+      if (!k) return send(res, 404, { error: '이미 끊었거나 없는 키예요' });
+      if (req.method === 'PATCH') {
+        const body = await readJson(req);
+        const v = roomKeys.update(k.id, { paused: !!body.paused });
+        runner.addSystemMessage(k.roomId, `${k.name} 방 주소를 ${v.paused ? '멈췄어요' : '다시 켰어요'}`, '방 주소');
+        return send(res, 200, v);
+      }
+      if (req.method === 'DELETE') {
+        roomKeys.revoke(k.id);
+        runner.addSystemMessage(k.roomId, `${k.name} 연결을 끊었어요`, '방 주소');
+        return send(res, 200, { ok: true });
+      }
+    }
+    if (p === '/api/roomkeys/outside') {
+      if (req.method === 'GET') return send(res, 200, outside.info());
+      if (req.method === 'PUT') {
+        const body = await readJson(req);
+        const patch = {};
+        if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+        if (body.relay !== undefined) {
+          try {
+            patch.relay = body.relay ? checkRelay(body.relay) : '';
+          } catch (err) {
+            return send(res, 400, { error: err.message });
+          }
+        }
+        roomKeys.setOutside(patch);
+        if (outsideLive) outside.start();
+        return send(res, 200, outside.info());
+      }
+    }
+
     // Host / Origin / Sec-Fetch-Site / access-token checks for every request
     // (API and pages) happen before routing, in makeGuard (src/security.js):
     // other websites can't call the API (CSRF, e.g. logging the app into an
@@ -243,7 +404,12 @@ export function createApp({
     }
     // AI 연결 도우미: status + recommendations, and a one-shot connection test.
     if (p === '/api/setup' && req.method === 'GET') {
-      const items = await setupStatus(store.getSettings(), { home });
+      if (url.searchParams.has('fresh')) {
+        forgetProbe(); // "다시 확인"
+        forgetAccountProbe();
+        forgetAntigravityProbe();
+      }
+      const items = (await setupStatus(store.getSettings(), { home })).map((i) => (accounts[i.id] ? { ...i, login: accounts[i.id].loginState() } : i));
       return send(res, 200, recommend(items, url.searchParams.get('need') || 'free'));
     }
     if ((g = m(/^\/api\/providers\/([\w-]+)\/test$/)) && req.method === 'POST') {
@@ -261,6 +427,46 @@ export function createApp({
         return send(res, 200, { ok: true, reply: String(reply).trim().slice(0, 300), ms: Date.now() - started });
       } catch (err) {
         return send(res, 200, { ok: false, error: err.message });
+      }
+    }
+    // ---- account logins: Claude Code, Codex (Figma v0.3.0 28–29, phone M14) ----
+    const am = p.match(/^\/api\/accounts\/(claude-cli|codex-cli)(\/login|\/login\/code|\/logout)?$/);
+    if (am) {
+      const acct = accounts[am[1]];
+      const sub = am[2] || '';
+      try {
+        if (!sub && req.method === 'GET') return send(res, 200, await acct.details());
+        if (!sub && req.method === 'PUT') return send(res, 200, acct.setPrefs(await readJson(req)));
+        if (sub === '/login' && req.method === 'GET') return send(res, 200, acct.loginState());
+        if (sub === '/login' && req.method === 'POST') return send(res, 200, acct.startLogin(await readJson(req).catch(() => ({}))));
+        if (sub === '/login' && req.method === 'DELETE') {
+          acct.cancelLogin();
+          return send(res, 200, acct.loginState());
+        }
+        if (sub === '/login/code' && req.method === 'POST') return send(res, 200, acct.submitCode((await readJson(req)).code));
+        if (sub === '/logout' && req.method === 'POST') {
+          await acct.logout();
+          return send(res, 200, { ok: true });
+        }
+      } catch (err) {
+        return send(res, err.status || 500, { error: err.message });
+      }
+    }
+    // ---- account logins (Figma v0.3.0 30–31) ----
+    if (p === '/api/accounts/muse-cli' && req.method === 'GET') return send(res, 200, await muse.details());
+    if (p === '/api/accounts/muse-cli' && req.method === 'PUT') return send(res, 200, muse.setPrefs(await readJson(req)));
+    if (p === '/api/accounts/muse-cli/login' && req.method === 'GET') return send(res, 200, muse.loginState());
+    if (p === '/api/accounts/muse-cli/login' && req.method === 'POST') return send(res, 200, muse.startLogin());
+    if (p === '/api/accounts/muse-cli/login' && req.method === 'DELETE') {
+      muse.cancelLogin();
+      return send(res, 200, muse.loginState());
+    }
+    if (p === '/api/accounts/muse-cli/logout' && req.method === 'POST') {
+      try {
+        await muse.logout();
+        return send(res, 200, { ok: true });
+      } catch (err) {
+        return send(res, 500, { error: err.message });
       }
     }
     if (p === '/api/settings' && req.method === 'GET') {
@@ -284,6 +490,47 @@ export function createApp({
         if (!patch.CUSTOM_SOURCES.length) patch.CUSTOM_SOURCES = null;
       }
       store.saveSettings(patch);
+      return send(res, 200, { ok: true });
+    }
+
+    // ---- 지침 (Figma v0.3.0 26): 내 기본 지침 + AI별 기본 지침, shared settings that sync ----
+    if (p === '/api/instructions' && req.method === 'GET') {
+      const s = store.getSettings();
+      const map = parseAiInstructions(s.AI_INSTRUCTIONS);
+      // Every AI the person can meet: connected now, already in a room, or with saved 지침.
+      const ais = new Map();
+      const add = (name, via) => {
+        const k = name.toLowerCase();
+        const cur = ais.get(k) || { name, via: [], connected: false, rooms: 0 };
+        if (via && !cur.via.includes(via)) cur.via.push(via);
+        ais.set(k, cur);
+        return cur;
+      };
+      for (const a of await runner.available().catch(() => [])) add(llmNameOf({ provider: a.id, name: a.name }), a.name).connected = true;
+      for (const r of store.listRooms()) {
+        for (const llm of new Set((r.participants || []).filter((x) => x.provider !== 'mock').map((x) => x.llm || llmNameOf(x)))) add(llm).rooms++;
+      }
+      for (const name of Object.keys(map)) add(name);
+      const list = [...ais.values()].map((a) => ({ ...a, text: map[Object.keys(map).find((k) => k.toLowerCase() === a.name.toLowerCase())] || '' }));
+      list.sort((a, b) => Number(b.connected) - Number(a.connected) || Number(!!b.text) - Number(!!a.text) || a.name.localeCompare(b.name));
+      return send(res, 200, { global: s.INSTRUCTIONS || '', ais: list, max: { global: INSTRUCTIONS_MAX, ai: AI_INSTRUCTIONS_MAX } });
+    }
+    if (p === '/api/instructions' && req.method === 'PUT') {
+      // { global?: string, ai?: { "Claude": "…" | "" } } — "" removes that AI's 지침.
+      const body = await readJson(req);
+      const patch = {};
+      if (body.global !== undefined) patch.INSTRUCTIONS = cleanRules(body.global, INSTRUCTIONS_MAX) || null;
+      if (body.ai && typeof body.ai === 'object' && !Array.isArray(body.ai)) {
+        const map = parseAiInstructions(store.getSettings().AI_INSTRUCTIONS);
+        for (const [name, text] of Object.entries(body.ai)) {
+          const n = String(name).trim().slice(0, 40);
+          if (!n) continue;
+          for (const k of Object.keys(map)) if (k.toLowerCase() === n.toLowerCase()) delete map[k];
+          if (cleanRules(text, AI_INSTRUCTIONS_MAX)) map[n] = text;
+        }
+        patch.AI_INSTRUCTIONS = serializeAiInstructions(map);
+      }
+      if (Object.keys(patch).length) store.saveSettings(patch);
       return send(res, 200, { ok: true });
     }
 
@@ -353,26 +600,64 @@ export function createApp({
     if ((g = m(/^\/api\/approvals\/(e_[0-9a-f]{12})$/))) {
       if (req.method === 'GET') {
         const e = edits.get(g[1]);
+        if (e && url.searchParams.get('view') === 'diff') return send(res, 200, { files: editDiff(e) });
         return e ? send(res, 200, { ...editSummary(e), files: e.files.map((f) => ({ ...f, created: f.before == null })) }) : send(res, 404, { error: 'not found' });
       }
       if (req.method === 'POST') {
         const body = await readJson(req);
-        const e0 = edits.get(g[1]);
-        if (!e0) return send(res, 404, { error: '허락 요청을 찾지 못했어요' });
-        let e;
         try {
-          e = edits.decide(g[1], body.decision, allowedFolder(workPrefs(store.getSettings()), e0.folder));
+          return send(res, 200, editSummary(decideEdit(g[1], body.decision)));
         } catch (err) {
           const after = edits.get(g[1]);
-          if (after) runner.editDecided(after);
-          return send(res, err.status || (after?.state === 'conflict' ? 409 : 400), { error: err.message, approval: editSummary(after) });
+          return send(res, err.status || (after?.state === 'conflict' ? 409 : 400), { error: err.message, ...(after ? { approval: editSummary(after) } : {}) });
         }
-        runner.editDecided(e);
-        const n = e.files.length;
-        const text = { applied: `${e.agent.name}의 제안대로 파일 ${n}개를 고쳤어요.`, rejected: `${e.agent.name}의 파일 수정 제안을 거절했어요. 파일은 그대로예요.`, reverted: `고쳤던 파일 ${n}개를 원래대로 되돌렸어요.` }[e.state];
-        if (text && store.getRoom(e.roomId)) runner.addSystemMessage(e.roomId, text, '실제 작업 모드');
-        return send(res, 200, editSummary(e));
       }
+    }
+
+    // ---- skills (스킬 보관함) ----
+    if (p === '/api/skills' && req.method === 'GET') return send(res, 200, { skills: skills.list(), targets: TARGETS.map(({ dir, ...t }) => t), packs: PACKS.map(({ items, bundled, ...pk }) => ({ ...pk, count: (items || bundled).length })) });
+    if (p === '/api/skills' && req.method === 'POST') {
+      // Several at once from the import dialog, or one written by hand.
+      const body = await readJson(req);
+      const list = Array.isArray(body.items) ? body.items : [body];
+      try {
+        const added = list.slice(0, 50).map((it) => skills.add({ ...it, source: it.source || { kind: 'manual', ref: '직접 씀' } }));
+        return send(res, 201, { added });
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if (p === '/api/skills/find' && req.method === 'POST') {
+      const body = await readJson(req);
+      try {
+        if (body.from === 'local') {
+          const found = skills.scanLocal();
+          return send(res, 200, { total: found.length, skills: found });
+        }
+        if (body.from === 'github') return send(res, 200, await findGithubSkills(body.url, skillFetch ? { fetchImpl: skillFetch } : {}));
+        if (body.from === 'pack') {
+          const found = await packSkills(String(body.pack || ''), skillFetch ? { fetchImpl: skillFetch } : {});
+          return send(res, 200, { total: found.length, skills: found });
+        }
+        return send(res, 400, { error: 'from은 local, github, pack 중 하나예요' });
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    if ((g = m(/^\/api\/skills\/(sk_[0-9a-f]+)$/))) {
+      if (req.method === 'GET') {
+        const s = skills.get(g[1]);
+        return s ? send(res, 200, s) : send(res, 404, { error: 'skill not found' });
+      }
+      if (req.method === 'PATCH') {
+        try {
+          const s = skills.update(g[1], await readJson(req));
+          return s ? send(res, 200, s) : send(res, 404, { error: 'skill not found' });
+        } catch (e) {
+          return send(res, 400, { error: e.message });
+        }
+      }
+      if (req.method === 'DELETE') return skills.remove(g[1]) ? send(res, 200, { ok: true }) : send(res, 404, { error: 'skill not found' });
     }
 
     // ---- rooms ----
@@ -386,33 +671,223 @@ export function createApp({
       if (!room) return send(res, 404, { error: 'room not found' });
       if (req.method === 'GET') {
         if (!runner.status(room.id).running) room = (await runner.syncParticipants(room.id)) || room;
-        return send(res, 200, { ...room, status: runner.status(room.id) });
+        return send(res, 200, { ...room, status: runner.status(room.id), context: contextInfo(room) });
       }
       if (req.method === 'DELETE') {
         runner.stop(room.id);
         store.deleteRoom(room.id);
+        roomKeys.revokeAll(room.id); // its 방 주소 keys stop working with it
         return send(res, 200, { ok: true });
       }
       if (req.method === 'PATCH') {
         const body = await readJson(req);
         if (body.title !== undefined) room.title = body.title;
         if (body.topic !== undefined) room.topic = body.topic;
+        const rulesNote = [];
+        if (body.rules !== undefined && cleanRules(body.rules, RULES_MAX) !== (room.rules || '')) {
+          room.rules = cleanRules(body.rules, RULES_MAX);
+          rulesNote.push('방 규칙');
+        }
+        if (body.leadRules !== undefined && cleanRules(body.leadRules, LEAD_RULES_MAX) !== (room.leadRules || '')) {
+          room.leadRules = cleanRules(body.leadRules, LEAD_RULES_MAX);
+          rulesNote.push('진행 지침');
+        }
+        // 내 기본 지침 in this room: follow all / drop some lines / off; AI별 기본 지침 on or off.
+        if (INSTRUCTION_MODES.includes(body.instructionsMode)) {
+          if (body.instructionsMode === 'follow') delete room.instructionsMode;
+          else room.instructionsMode = body.instructionsMode;
+        }
+        if (body.instructionsSkip !== undefined) {
+          const skip = cleanInstructionSkip(body.instructionsSkip);
+          if (skip.length) room.instructionsSkip = skip;
+          else delete room.instructionsSkip;
+        }
+        if (typeof body.aiInstructions === 'boolean') {
+          if (body.aiInstructions) delete room.aiInstructions;
+          else room.aiInstructions = false;
+        }
         if (Array.isArray(body.participants)) room.participants = body.participants.map(makeParticipant);
+        // 이 방에서 쓸 스킬: { skillId: true|false } overrides the library; null = follow it.
+        if (body.skills === null) delete room.skills;
+        else if (body.skills && typeof body.skills === 'object') {
+          room.skills = Object.fromEntries(Object.entries(body.skills).filter(([k, v]) => /^sk_[0-9a-f]+$/.test(k) && typeof v === 'boolean'));
+        }
         if (['lead', 'compare', 'all'].includes(body.mode)) room.mode = body.mode;
         if (typeof body.autoParticipants === 'boolean') room.autoParticipants = body.autoParticipants;
         if (body.leadId !== undefined) room.leadId = body.leadId || null;
+        if (body.coLeadId !== undefined) room.coLeadId = body.coLeadId && body.coLeadId !== room.leadId ? body.coLeadId : null;
+        if (body.askFor !== undefined) room.askFor = cleanAskFor(body.askFor);
+        if (typeof body.handoff === 'boolean') room.handoff = body.handoff;
         if (body.respondWhen === 'always' || body.respondWhen === 'mention') room.respondWhen = body.respondWhen;
         if (typeof body.numberCheck === 'boolean') room.numberCheck = body.numberCheck;
         if (typeof body.coverageCheck === 'boolean') room.coverageCheck = body.coverageCheck;
         if (body.followUpRounds !== undefined) room.followUpRounds = Math.max(0, Math.min(10, Number(body.followUpRounds) || 0));
         if (body.clearMessages) room.messages = [];
+        // 이어가기 제안 "나중에" (this room only), and 보관 풀기 for a room that was continued.
+        if (typeof body.continueDismissed === 'boolean') room.continueDismissed = body.continueDismissed;
+        if (body.archived === false && room.archived) {
+          delete room.archived;
+          delete room.archivedAt;
+        }
         if (body.workFolder !== undefined) {
           if (!body.workFolder) delete room.workFolder;
           else if (!allowedFolder(workPrefs(store.getSettings()), body.workFolder)) return send(res, 400, { error: '설정 > 실제 작업 모드에서 허락한 폴더만 고를 수 있어요' });
           else room.workFolder = body.workFolder;
         }
         store.saveRoom(room);
-        return send(res, 200, room);
+        // A note only helps once the conversation has started; an empty room keeps its empty state.
+        if (rulesNote.length && room.messages.length) {
+          const what = rulesNote.join('과 ');
+          const empty = rulesNote.every((k) => !(k === '방 규칙' ? room.rules : room.leadRules));
+          runner.addSystemMessage(room.id, empty ? `${what}을 비웠어요.` : `${what}을 바꿨어요. 다음 답부터 ${rulesNote.includes('방 규칙') ? '모든 AI가' : '진행 담당이'} 따라요.`);
+        }
+        return send(res, 200, store.getRoom(room.id) || room);
+      }
+    }
+    // ---- AI 상태 탭, 승인 카드, 맡을 AI 없음, 다시 부르기 (Figma v0.3.0 18·20) ----
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/ai-status$/)) && req.method === 'GET') {
+      const room = store.getRoom(g[1]);
+      if (!room) return send(res, 404, { error: 'room not found' });
+      return send(res, 200, aiStatus(room, runner.live(room.id), store.getSettings()));
+    }
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/(approval|no-owner|nudge)$/)) && req.method === 'POST') {
+      const [, id, action] = g;
+      const room = store.getRoom(id);
+      if (!room) return send(res, 404, { error: 'room not found' });
+      const body = await readJson(req);
+      try {
+        if (action === 'approval') {
+          if (!['approve', 'reject'].includes(body.decision)) return send(res, 400, { error: 'decision은 approve 또는 reject예요' });
+          const { message, agentId } = runner.decideApproval(id, String(body.messageId || ''), body.decision);
+          inboxChanged();
+          // The AI that asked hears the answer and carries on (or suggests another way).
+          if (!runner.status(id).running && room.participants.some((p) => p.id === agentId && p.enabled)) background(id, runner.respond(id, [agentId]));
+          return send(res, 200, message);
+        }
+        if (action === 'no-owner') {
+          if (!['mine', 'connect'].includes(body.choice)) return send(res, 400, { error: 'choice는 mine 또는 connect예요' });
+          return send(res, 200, runner.resolveNoOwner(id, String(body.messageId || ''), body.choice));
+        }
+        // nudge: call a quiet AI again. A copy & paste turn is re-sent (webhook) and
+        // re-announced; otherwise the AI takes a fresh turn.
+        const agent = room.participants.find((p) => p.id === body.agentId && p.enabled);
+        if (!agent) return send(res, 404, { error: '이 방에서 켜져 있는 AI가 아니에요' });
+        const wait = [...runner.waiting].find(([, w]) => w.roomId === id && w.agentId === agent.id);
+        if (wait) {
+          const card = room.messages.find((x) => x.requestId === wait[0]);
+          runner.onManual?.({ roomId: id, room, agent, requestId: wait[0], prompt: card?.prompt || '' });
+          notifier.notify({ kind: 'waiting', title: `${subj(agent.name)} 내 답을 기다려요`, body: room.title, roomId: id, key: `nudge:${wait[0]}:${Date.now()}` });
+          return send(res, 202, { resent: true });
+        }
+        if (runner.status(id).running) return send(res, 409, { error: 'AI들이 대화 중이에요. 끝난 뒤 다시 불러 주세요.' });
+        background(id, runner.respond(id, [agent.id]));
+        return send(res, 202, { ok: true });
+      } catch (err) {
+        return send(res, err.status || 400, { error: err.message });
+      }
+    }
+
+    // ---- 새 글 알리는 방법: copy & paste AIs' webhook / polling (Figma v0.3.0 21) ----
+    if (p === '/api/hooks' && req.method === 'GET') {
+      // Every copy & paste AI that appears in a room, with its delivery settings.
+      const seen = new Map();
+      for (const meta of store.listRooms()) {
+        for (const q of store.getRoom(meta.id)?.participants || []) {
+          if (q.provider !== 'manual') continue;
+          const key = hookKey(q);
+          if (key && !seen.has(key)) seen.set(key, { key, name: q.llm || q.name });
+        }
+      }
+      for (const key of Object.keys(store.getSettings().HOOKS || {})) if (!seen.has(key)) seen.set(key, { key, name: key });
+      return send(res, 200, [...seen.values()].map((x) => ({ ...x, ...hookPrefs(store.getSettings(), x.key), pollMinutes: POLL_MINUTES })));
+    }
+    if ((g = m(/^\/api\/hooks\/([^/]+)$/)) && req.method === 'PUT') {
+      const key = decodeURIComponent(g[1]).toLowerCase();
+      const body = await readJson(req);
+      const patch = {};
+      for (const k of ['mode', 'url', 'fallback']) if (body[k] !== undefined) patch[k] = body[k];
+      try {
+        return send(res, 200, { key, ...saveHook(store, key, patch) });
+      } catch (err) {
+        return send(res, 400, { error: err.message });
+      }
+    }
+    if ((g = m(/^\/api\/hooks\/([^/]+)\/test$/)) && req.method === 'POST') {
+      const key = decodeURIComponent(g[1]).toLowerCase();
+      const h = hookPrefs(store.getSettings(), key);
+      if (!h.url) return send(res, 400, { error: '웹훅 주소를 먼저 넣어 주세요' });
+      const r = await postHook(hookFetch, h.url, { type: 'test', ai: key, at: new Date().toISOString() });
+      const lastTest = { at: new Date().toISOString(), ok: r.ok, ms: r.ms, ...(r.error ? { error: r.error } : {}) };
+      saveHook(store, key, { lastTest, ...(r.ok ? { fails: 0 } : {}) });
+      return send(res, 200, lastTest);
+    }
+    if (p === '/api/hooks/pending' && req.method === 'GET') {
+      // For AIs that check in every few minutes: the turns waiting for them right now.
+      const key = String(url.searchParams.get('ai') || '').toLowerCase();
+      if (!key) return send(res, 400, { error: 'ai=이름 이 필요해요' });
+      saveHook(store, key, { lastPollAt: new Date().toISOString() });
+      const out = [];
+      for (const [requestId, w] of runner.waiting) {
+        const room = store.getRoom(w.roomId);
+        const agent = room?.participants.find((q) => q.id === w.agentId);
+        if (!agent || hookKey(agent) !== key) continue;
+        agent.lastSeenAt = new Date().toISOString();
+        store.saveRoom(room);
+        const card = room.messages.find((x) => x.requestId === requestId);
+        out.push({ requestId, room: { id: room.id, title: room.title }, ai: agent.name, since: w.since, prompt: card?.prompt || '' });
+      }
+      return send(res, 200, { pending: out, reply: { method: 'POST', path: '/api/hooks/reply' } });
+    }
+    if (p === '/api/hooks/reply' && req.method === 'POST') {
+      const body = await readJson(req);
+      const reply = String(body.reply ?? '').trim();
+      if (!reply) return send(res, 400, { error: '답이 비어 있어요' });
+      if (!runner.answerManual(String(body.requestId || ''), reply)) return send(res, 404, { error: '이미 답했거나 기다리는 요청이 아니에요' });
+      return send(res, 200, { ok: true });
+    }
+
+    // AI draft of room rules from the title, topic and first request. Not saved.
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/rules\/draft$/)) && req.method === 'POST') {
+      const room = store.getRoom(g[1]);
+      if (!room) return send(res, 404, { error: 'room not found' });
+      try {
+        return send(res, 200, { draft: await draftRules(room, (provider, r) => (chatFn || providerChat)(provider, r, store.getSettings())) });
+      } catch (e) {
+        return send(res, 400, { error: e.message });
+      }
+    }
+    // 긴 방 요약해서 새 방으로 이어가기 (Figma v0.3.0 24–25). The draft is not saved;
+    // the person edits it, then /continue makes the new room and archives this one.
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/continue(\/draft)?$/)) && req.method === 'POST') {
+      const room = store.getRoom(g[1]);
+      if (!room) return send(res, 404, { error: 'room not found' });
+      const body = await readJson(req);
+      if (g[2]) {
+        const chatOne = (provider, r) =>
+          Promise.race([
+            (chatFn || providerChat)(provider, r, store.getSettings()),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('90초 안에 답하지 않았어요')), SUMMARY_TIMEOUT_MS).unref()),
+          ]);
+        try {
+          const out = await draftSummary(room, chatOne, {
+            by: body.by ? String(body.by) : undefined,
+            onProgress: (p) => runner._emit(room.id, 'summary-progress', p),
+          });
+          return send(res, 200, out);
+        } catch (e) {
+          return send(res, 400, { error: e.message });
+        }
+      }
+      if (runner.status(room.id).running) return send(res, 409, { error: 'AI들이 대화 중이에요. 멈춘 뒤 이어가 주세요.' });
+      try {
+        const { room: old, next } = continueRoom(room, { title: body.title, summary: body.summary, carry: body.carry, by: body.by });
+        store.saveRoom(next);
+        store.saveRoom(old);
+        runner._emit(old.id, 'message', old.messages[old.messages.length - 1]);
+        runner._emit(old.id, 'room', { archived: true, continuedTo: old.continuedTo });
+        return send(res, 201, (await runner.syncParticipants(next.id)) || next);
+      } catch (e) {
+        return send(res, e.status || 400, { error: e.message });
       }
     }
     if ((g = m(/^\/api\/rooms\/([\w-]+)\/tasks$/)) && req.method === 'GET') {
@@ -431,6 +906,19 @@ export function createApp({
       });
       return;
     }
+    // 다른 AI에게 검토 요청 (Figma v0.3.0 38)
+    if ((g = m(/^\/api\/rooms\/([\w-]+)\/review(?:\/(m_\w+))?$/)) && req.method === 'POST') {
+      if (!store.getRoom(g[1])) return send(res, 404, { error: 'room not found' });
+      const body = await readJson(req);
+      try {
+        const { ask, run } = g[2] ? runner.settleReview(g[1], g[2], body.choice) : runner.requestReview(g[1], body);
+        background(g[1], run);
+        return send(res, 202, { ok: true, ...(ask ? { ask } : {}) });
+      } catch (err) {
+        return send(res, err.status || 400, { error: err.message });
+      }
+    }
+
     if ((g = m(/^\/api\/rooms\/([\w-]+)\/(messages|respond|auto|stop|synthesize|paste|resume|debate)$/)) && req.method === 'POST') {
       const [, id, action] = g;
       const room = store.getRoom(id);
@@ -448,6 +936,7 @@ export function createApp({
         return send(res, 200, { ok: true });
       }
       if (busy) return send(res, 409, { error: 'AI들이 대화 중입니다. 멈춘 뒤 다시 시도하세요.' });
+      if (room.archived) return send(res, 409, { error: '보관한 방이라 새 글을 쓸 수 없어요. 이어간 새 방에서 이어가거나 보관을 풀어 주세요.' });
       if (action === 'messages') {
         const content = String(body.content || '').trim();
         // Pasted pictures arrive as data URLs and are stored as files.
@@ -464,7 +953,7 @@ export function createApp({
           }
         }
         if (!content && !images.length) return send(res, 400, { error: 'empty message' });
-        // @이름 → 그 AI만, 팀장 모드 → 팀장이 나눠 맡김, 아니면 모두 차례로.
+        // @이름 → 그 AI만, 진행 담당 모드 → 진행 담당이 나눠 맡김, 아니면 모두 차례로.
         const { msg, run } = await runner.handleHuman(id, content || '(사진)', { respond: body.respond === 'none' ? 'none' : 'auto', images });
         background(id, run);
         return send(res, 201, msg);
@@ -514,7 +1003,7 @@ export function createApp({
     }
 
     // ---- account sync ----
-    if (p === '/api/sync' && req.method === 'GET') return send(res, 200, sync.info());
+    if (p === '/api/sync' && req.method === 'GET') return send(res, 200, { ...sync.info(), keys: sync.keyChoices(), rooms: store.listRooms().length });
     if ((g = m(/^\/api\/sync\/(signup|login|logout|now|password)$/)) && req.method === 'POST') {
       const body = await readJson(req);
       try {
@@ -534,6 +1023,10 @@ export function createApp({
       } catch (err) {
         return send(res, 400, { error: err.message });
       }
+    }
+    if (p === '/api/sync/answers/stop' && req.method === 'POST') {
+      hubAnswer.stopAll();
+      return send(res, 200, { ok: true });
     }
     if (p === '/api/sync/devices' && req.method === 'GET') {
       try {
@@ -618,16 +1111,48 @@ export function createApp({
     send(res, 404, { error: 'not found' });
   }
 
+  // Room MCP straight to this computer (local keys). The room key is the credential,
+  // so the app token isn't needed, but only this machine may call it, never a browser.
+  const mcpLocal = async (req, res) => {
+    const deny = (status, error) => send(res, status, { error });
+    if (!isLoopback(String(req.socket.remoteAddress || '').replace(/^::ffff:/, ''))) return deny(403, '방 주소는 이 컴퓨터 안에서만 열려요');
+    const host = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '');
+    if (!isLoopback(host)) return deny(403, '방 주소는 127.0.0.1로만 열려요');
+    if (req.headers.origin || req.headers['sec-fetch-site']) return deny(403, '브라우저에서 보낸 요청은 받지 않아요');
+    let body = '';
+    try {
+      body = (await readBody(req, 512 * 1024)).toString('utf8');
+    } catch {
+      return deny(413, '요청이 너무 커요');
+    }
+    const out = await roomMcp.handle({ method: req.method, path: new URL(req.url, 'http://localhost').pathname, headers: req.headers, body }, 'local', 'local');
+    res.writeHead(out.status, out.headers);
+    res.end(out.body);
+  };
+
   const server = http.createServer((req, res) => {
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+    if (req.url.startsWith('/mcp/'))
+      return void mcpLocal(req, res).catch((err) => {
+        if (!res.headersSent) send(res, 500, { error: err.message });
+        else res.end();
+      });
     if (!guard(req, res)) return;
     route(req, res).catch((err) => {
       if (!res.headersSent) send(res, 500, { error: err.message });
       else res.end();
     });
   });
-  server.on('close', () => timers.forEach(clearInterval));
-  return { server, store, runner, library, sync, notifier, edits, pollSessions, inbox };
+  server.on('close', () => {
+    muse.close();
+    Object.values(accounts).forEach((a) => a.close());
+    timers.forEach(clearInterval);
+    outside.stop();
+    hubAnswer.close();
+    hubInbox.close();
+    sync.stop();
+  });
+  return { server, store, runner, library, sync, notifier, edits, pollSessions, inbox, roomKeys, roomMcp, outside, hubAnswer, hubInbox };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
